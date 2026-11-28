@@ -42,25 +42,30 @@ def decode_once:
 # Three passes, so double and triple encoding (%2540) is undone too.
 def decode_escapes: decode_once | decode_once | decode_once;
 
-def credential_keys:
-  "password|passwd|pwd|secret|client_secret|api_key|apikey|token|access_token|refresh_token|id_token|authorization";
+# Line separators become one space BEFORE any redaction, so nothing can hide
+# behind a line break and no later whitespace step can splice text back:
+# CR, LF (so CRLF too), tab, vertical tab, form feed, NEL (U+0085), and the
+# Unicode line and paragraph separators (U+2028, U+2029).
+def normalize_separators:
+  ([133, 8232, 8233] | implode) as $unicode
+  | gsub("[\\r\\n\\t\\f\\x0b" + $unicode + "]+"; " ");
 
-# Bearer/Basic credentials, JWTs, credential query parameters, and
-# credential key/value pairs (`key: value`, `key=value`, JSON `"key":"value"`):
-#   - a quoted value is redacted whole, up to its closing quote (spaces,
-#     commas, semicolons and escaped quotes included);
-#   - an unterminated quote is redacted to the end of the text;
-#   - an unquoted value is redacted to the end of the line, because an
-#     unquoted value has no reliable end (`password: A B,C` -> `password: [redacted]`).
+# Words that mark the start of a secret (case-insensitive, whole word).
+def secret_keywords:
+  "password|passwd|pwd|token|access_token|refresh_token|id_token|secret|client_secret|api_key|apikey|authorization|bearer|basic|set-cookie|cookie|session|client_name|connection|otp|code";
+
+# Secrets in free text. Once a secret keyword appears followed by `:`, `=` or
+# whitespace, EVERYTHING from there to the end of the field is redacted:
+# `password: A B` + newline + `C` -> `password: [redacted]`. The filter does
+# not try to find where a value ends (quotes, commas and line breaks are all
+# attacker-controlled). Bare JWTs and key/sig query parameters are redacted
+# too. Over-redaction (for example "Wrong code entered" -> "Wrong code
+# [redacted]") is accepted.
 def redact_secrets:
-  credential_keys as $keys
-  | gsub("(?i)(?<k>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+"; "\(.k) [redacted-token]")
+  secret_keywords as $keys
   | gsub("eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*"; "[redacted-token]")
-  | gsub("(?i)(?<k>[?&;](access_token|id_token|refresh_token|token|code|client_secret|secret|password|pwd|api_key|apikey|key|sig|signature)=)[^&\\s\"']+"; "\(.k)[redacted]")
-  | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)\"(?:[^\"\\\\]|\\\\.)*\""; "\(.k)\"[redacted]\"")
-  | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)'(?:[^'\\\\]|\\\\.)*'"; "\(.k)'[redacted]'")
-  | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)[\"'][^\"']*$"; "\(.k)[redacted]")
-  | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)[^\\s\"'][^\\n]*"; "\(.k)[redacted]");
+  | gsub("(?i)(?<k>[?&;](key|sig|signature)=)[^&\\s\"']+"; "\(.k)[redacted]")
+  | sub("(?i)(?<k>\\b(?:" + $keys + ")\\b[\"']?(?:\\s*[:=]\\s*|\\s+))[\\s\\S]*$"; "\(.k)[redacted]");
 
 def redact_emails:
   # Quoted local parts, including escaped quotes ("sample\"local"@example.com) ...
@@ -87,17 +92,16 @@ def redact_ipv6:
 def redact_ipv4:
   gsub("(?<![0-9])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![0-9])"; "[redacted-ip]");
 
-# For the user_id field: decode, then redact credentials, emails and IPs. The
-# user ID itself is kept (it is the point of the field).
+# Decode, normalize line separators, then redact credentials, emails and IPs.
 def redact:
   if . == null then null
-  else tostring | decode_escapes | redact_secrets | redact_emails | redact_ipv6 | redact_ipv4
+  else tostring | decode_escapes | normalize_separators | redact_secrets | redact_emails | redact_ipv6 | redact_ipv4
   end;
 
 # For free text (description, client_name, connection): also redacts user IDs.
 def redact_text:
   if . == null then null
-  else tostring | decode_escapes | redact_secrets | redact_user_ids | redact_emails | redact_ipv6 | redact_ipv4
+  else tostring | decode_escapes | normalize_separators | redact_secrets | redact_user_ids | redact_emails | redact_ipv6 | redact_ipv4
   end;
 
 # --- Strict output checks (fail closed) --------------------------------------
@@ -140,7 +144,8 @@ def looks_jwt:
 
 def looks_encoded: looks_base64 or looks_jwt;
 
-# Collapses whitespace after redaction (redaction is line-aware, so it runs first).
+# Collapses whitespace after redaction. Line separators were already turned
+# into spaces before redaction, so this cannot join a redacted value to text.
 def squash: gsub("\\s+"; " ") | gsub("^ | $"; "");
 
 # Description: decoded, redacted, then allowlisted ASCII, not encoded-looking,
@@ -170,20 +175,35 @@ def safe_name:
     end
   end;
 
-# user_id: a string of at most 128 ASCII characters from [A-Za-z0-9_.|:-]
-# after decoding and redaction. An embedded email is shown as
-# [redacted-email] (samlp|corp|[redacted-email]); anything else that does not
-# fit (fullwidth @, a stringified object, spaces, overlong) is withheld.
+# user_id: a strict allowlist, no pattern-based redaction. A value passes
+# unchanged ONLY when it is exactly <provider>|<id> (two segments, printable
+# ASCII, at most 128 characters) and the id has the provider's known shape:
+#   auth0, email, sms                              ^[0-9a-f]{24}$
+#   google-oauth2, github, apple, windowslive,
+#   facebook, twitter, linkedin                    ^[0-9]{1,32}$
+# Anything else becomes "<provider>|[withheld]" if the provider is one of
+# those or a known enterprise strategy (samlp, oidc, waad, ad, adfs,
+# pingfederate, okta), so every multi-segment enterprise ID is withheld.
+# Otherwise it becomes "[withheld]": an unrecognised provider string is never
+# echoed. Non-strings are "[withheld]"; null stays null.
+def hex_id_providers: ["auth0", "email", "sms"];
+def numeric_id_providers: ["google-oauth2", "github", "apple", "windowslive", "facebook", "twitter", "linkedin"];
+def enterprise_strategies: ["samlp", "oidc", "waad", "ad", "adfs", "pingfederate", "okta"];
+
 def safe_user_id:
   if . == null then null
   elif type != "string" then "[withheld]"
   else raw_cap as $raw
-  | if ($raw | test("^\\s*[\\[{]")) then "[withheld]"
-    else ($raw | redact) as $u
-    | ($u | gsub("\\[redacted-email\\]"; "")) as $rest
-    | if ($u | length) > 128 or ($rest | test("^[A-Za-z0-9_.|:-]+$") | not) then "[withheld]"
-      else $u
-      end
+  | ($raw | split("|")) as $parts
+  | $parts[0] as $provider
+  | if ($parts | length) == 2
+        and ($raw | length) <= 128
+        and ($raw | test("^[ -~]+$"))
+        and ((($provider | IN(hex_id_providers[])) and ($parts[1] | test("^[0-9a-f]{24}$")))
+          or (($provider | IN(numeric_id_providers[])) and ($parts[1] | test("^[0-9]{1,32}$"))))
+      then $raw
+    elif $provider | IN(hex_id_providers[], numeric_id_providers[], enterprise_strategies[]) then "\($provider)|[withheld]"
+    else "[withheld]"
     end
   end;
 

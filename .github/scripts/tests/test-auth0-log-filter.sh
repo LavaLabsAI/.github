@@ -83,7 +83,9 @@ jq --arg long "$long" --arg jwt "$jwt" --arg bs "$bs" --arg b64ip "$b64_ip" --ar
         .description |= (gsub("JWT_PLACEHOLDER"; $jwt) | gsub("BACKSLASH"; $bs) | gsub("B64IP_PLACEHOLDER"; $b64ip))
       else . end
     | if (.client_name | type) == "string" then .client_name |= gsub("B64EMAIL_PLACEHOLDER"; $b64email) else . end
-    | if (.connection | type) == "string" then .connection |= gsub("JWTMIN_PLACEHOLDER"; $jwtmin) else . end
+    | if (.connection | type) == "string" then
+        .connection |= (gsub("JWTMIN_PLACEHOLDER"; $jwtmin) | gsub("LINESEP"; [8232] | implode))
+      else . end
     | if (.user_id | type) == "string" then
         .user_id |= (gsub("BACKSLASH"; $bs) | gsub("FULLWIDTH_AT"; [65312] | implode))
       else . end)' \
@@ -154,10 +156,14 @@ check "description: email and IPv4 redacted" '.L01.payload.custom_details.descri
 check "description: compressed IPv6 redacted" '.L02.payload.custom_details.description == "IP [redacted-ip] was blocked"'
 check "description: IPv4-mapped IPv6 redacted" '.L07.payload.custom_details.description == "Failed API operation from [redacted-ip]"'
 check "description: full IPv6, ::1 and MAC redacted; a time is kept" \
-  '.L19.payload.custom_details.description == "Leaked password from [redacted-ip] and [redacted-ip] at 12:30:45 via MAC [redacted-ip]"'
+  '.L19.payload.custom_details.description == "Leak seen from [redacted-ip] and [redacted-ip] at 12:30:45 via MAC [redacted-ip]"'
 check "description: empty -> null" '.L03.payload.custom_details.description == null'
 check "description: capped at 500 characters" '(.L18.payload.custom_details.description | length) == 500 and (.L18.payload.custom_details.description | endswith("..."))'
-check "description: quoted credential values -> withheld (P1)" '.L25.payload.custom_details.description == "[withheld]"'
+check "description: quoted credential values -> redacted to end of field (P1, R4)" '.L25.payload.custom_details.description == "Rejected password: [redacted]"'
+check "description: token: across CRLF redacted to end of field (R4 b)" '.L33.payload.custom_details.description == "Login token: [redacted]"'
+check "client_name: session: across LF redacted to end of field (R4 b)" '.L33.payload.custom_details.client_name == "Web session: [redacted]"'
+check "connection: password: across U+2028 redacted to end of field (R4 b)" '.L33.payload.custom_details.connection == "Conn password: [redacted]"'
+check "multi-segment enterprise user_id -> samlp|[withheld] (R4 a)" '.L33.payload.custom_details.user_id == "samlp|[withheld]"'
 check "description: Authorization value redacted to end of line" \
   '.L22.payload.custom_details.description == "[redacted-email] from IP:[redacted-ip] sent Authorization: [redacted]"'
 check "description: unquoted credential with spaces redacted to end of line (R3 P1)" \
@@ -167,7 +173,7 @@ check "description: unquoted credential with comma redacted to end of line (R3 P
 check "description: Base64 of an IP -> withheld (R3 P1)" '.L30.payload.custom_details.description == "[withheld]"'
 check "client_name: Base64 of an email -> withheld (R3 P1)" '.L30.payload.custom_details.client_name == "[withheld]"'
 check "connection: non-eyJ unsigned JWT -> withheld (R3 P1)" '.L30.payload.custom_details.connection == "[withheld]"'
-check "user_id: fullwidth @ (U+FF20) -> withheld (R3 P1)" '.L31.payload.custom_details.user_id == "[withheld]"'
+check "user_id: fullwidth @ (U+FF20) in an enterprise ID -> samlp|[withheld] (R3 P1, R4)" '.L31.payload.custom_details.user_id == "samlp|[withheld]"'
 check "user_id object, numeric client_name, array connection -> all withheld (R3 P1)" \
   '.L32.payload.custom_details | .user_id == "[withheld]" and .client_name == "[withheld]" and .connection == "[withheld]"'
 check "ordinary client_name kept" '.L10.payload.custom_details.client_name == "All Applications"'
@@ -178,8 +184,9 @@ check "description: escaped/encoded emails and IPs decoded then redacted (P1)" \
 check "description: provider|id user IDs redacted (P2)" \
   '.L27.payload.custom_details.description == "Blocked [redacted-user-id] and [redacted-user-id] from [redacted-ip]"'
 check "user_id kept in custom_details" '.L01.payload.custom_details.user_id == "auth0|5f7c8ec7c33c6c004bbafe82"'
-check "email inside user_id redacted" '.L04.payload.custom_details.user_id == "samlp|corp|[redacted-email]"'
-check "escaped email inside user_id decoded then redacted" '.L26.payload.custom_details.user_id == "samlp|corp|[redacted-email]"'
+check "enterprise user_id with an email -> samlp|[withheld] (R4)" '.L04.payload.custom_details.user_id == "samlp|[withheld]"'
+check "enterprise user_id with an escaped email -> samlp|[withheld] (R4)" '.L26.payload.custom_details.user_id == "samlp|[withheld]"'
+check "user_id key present on every alert (R4 a)" '[.[] | select(. != null) | .payload.custom_details | has("user_id")] | all'
 
 # No fixture email, IP, credential, encoded form or user ID from a description
 # may appear anywhere in any alert.
@@ -222,22 +229,30 @@ password: hunter2	password: [redacted]
 password: SYNTHETIC FIRST SECOND	password: [redacted]
 password: SYNTHETIC,TAIL	password: [redacted]
 password=SYNTHETIC FIRST;TAIL	password=[redacted]
-"password":"SYNTHETIC FIRST SECOND"	"password":"[redacted]"
-'password' = 'SYNTHETIC FIRST'	'password' = '[redacted]'
+"password":"SYNTHETIC FIRST SECOND"	"password":[redacted]
+'password' = 'SYNTHETIC FIRST'	'password' = [redacted]
 secret: SYNTHETIC TAIL	secret: [redacted]
 client_secret=SYNTHETIC,TAIL	client_secret=[redacted]
 api_key: SYNTHETIC TAIL	api_key: [redacted]
 token=SYNTHETIC;TAIL	token=[redacted]
 Authorization: SYNTHETIC TAIL	Authorization: [redacted]
-password: "SYNTHETIC FIRST" kept	password: "[redacted]" kept
+password: "SYNTHETIC FIRST" kept	password: [redacted]
 Wrong email or password.	Wrong email or password.
-GET /cb?code=abc&state=x	GET /cb?code=[redacted]&state=x
-Basic dXNlcjpwYXNz	Basic [redacted-token]
-password: "SYNTHETIC FIRST SECOND"	password: "[redacted]"
-{"client_secret":"SYNTHETIC,TAIL"}	{"client_secret":"[redacted]"}
-secret: "SYNTH\"ETIC TAIL;MORE" next	secret: "[redacted]" next
-token='SYNTHETIC;TAIL' next	token='[redacted]' next
+GET /cb?code=abc&state=x	GET /cb?code=[redacted]
+Basic dXNlcjpwYXNz	Basic [redacted]
+password: "SYNTHETIC FIRST SECOND"	password: [redacted]
+{"client_secret":"SYNTHETIC,TAIL"}	{"client_secret":[redacted]
+secret: "SYNTH\"ETIC TAIL;MORE" next	secret: [redacted]
+token='SYNTHETIC;TAIL' next	token=[redacted]
 password: "SYNTHETIC OPEN TAIL	password: [redacted]
+Bearer SYNTHETIC SYNTHETIC-TAIL	Bearer [redacted]
+Cookie: sid=SYNTHETIC; other=SYNTHETIC-TAIL	Cookie: [redacted]
+set-cookie: SYNTHETIC	set-cookie: [redacted]
+otp 123456 then SYNTHETIC-TAIL	otp [redacted]
+session=SYNTHETIC tail	session=[redacted]
+Leaked password from 203.0.113.5	Leaked password [redacted]
+Wrong code entered	Wrong code [redacted]
+Login with a leaked password	Login with a leaked password
 "sample\"local"@example.com tried	[redacted-email] tried
 john.doe%40example.com tried	[redacted-email] tried
 user%2540example.com tried	[redacted-email] tried
@@ -265,15 +280,93 @@ for pair in \
   if [ "$got" = "$expected" ]; then ok "redact_text (escaped): $expected"; else not_ok "redact_text: escaped input gave '$got', expected '$expected'"; fi
 done
 
-# An unquoted credential is redacted to the end of its line only.
-nl_case="$(printf 'password: SYNTHETIC FIRST\nnext line kept')"
+echo "== secrets are redacted to the END OF THE FIELD, across line separators (R4 b)"
+# Line separators, built at runtime from bytes: LF, CR, CRLF, U+2028, U+2029, U+0085.
+LF="$(printf '\n.')"
+LF="${LF%.}"
+CR="$(printf '\r')"
+LS="$(printf '\342\200\250')"
+PS="$(printf '\342\200\251')"
+NEL="$(printf '\302\205')"
+# The reviewer's repro, exactly.
 # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
-got="$(jqf '$s | redact_text | @json' --arg s "$nl_case")"
-if [ "$got" = '"password: [redacted]\nnext line kept"' ]; then
-  ok "redact_text: unquoted credential redacted to end of line, next line kept (R3 P1)"
+got="$(jqf '$s | redact_text | @json' --arg s "password: SYNTHETIC${LF}SYNTHETIC-TAIL")"
+if [ "$got" = '"password: [redacted]"' ]; then
+  ok "repro: password: SYNTHETIC<LF>SYNTHETIC-TAIL -> password: [redacted]"
 else
-  not_ok "redact_text: multi-line credential gave $got"
+  not_ok "repro: password: SYNTHETIC<LF>SYNTHETIC-TAIL gave $got"
 fi
+for kw in 'password:' 'token:' 'Bearer' 'client_name:' 'connection:'; do
+  for sep in LF CR CRLF U+2028 U+2029 U+0085; do
+    case "$sep" in
+      LF) s="$LF" ;;
+      CR) s="$CR" ;;
+      CRLF) s="$CR$LF" ;;
+      U+2028) s="$LS" ;;
+      U+2029) s="$PS" ;;
+      U+0085) s="$NEL" ;;
+    esac
+    # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+    got="$(jqf '$s | redact_text' --arg s "Login $kw SYNTHETIC${s}SYNTHETIC-TAIL more")"
+    if [ "$got" = "Login $kw [redacted]" ]; then
+      ok "$kw SYNTHETIC<$sep>SYNTHETIC-TAIL -> nothing after the keyword survives"
+    else
+      not_ok "$kw with $sep gave '$got', expected 'Login $kw [redacted]'"
+    fi
+  done
+done
+# A keyword directly followed by a line separator still starts redaction.
+# shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+got="$(jqf '$s | redact_text' --arg s "x token${LS}SYNTHETIC")"
+if [ "$got" = "x token [redacted]" ]; then ok "token<U+2028>SYNTHETIC -> token [redacted]"; else not_ok "token<U+2028>SYNTHETIC gave '$got'"; fi
+# Line separators are normalized to one space before redaction, even with no keyword.
+# shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+got="$(jqf '$s | redact_text | @json' --arg s "Login${LS}failed${CR}${LF}again${NEL}now${PS}end")"
+if [ "$got" = '"Login failed again now end"' ]; then
+  ok "CR/LF/CRLF/U+2028/U+2029/U+0085 normalized to single spaces before redaction"
+else
+  not_ok "separator normalization gave $got"
+fi
+
+echo "== user_id strict allowlist (R4 a)"
+hex24="5f7c8ec7c33c6c004bbafe82"
+# input => expected
+for row in \
+  "samlp|corp|$(b64 'sample@example.com') => samlp|[withheld]" \
+  "auth0|$(b64 'sample@example.com' | tr -d '=') => auth0|[withheld]" \
+  "google-oauth2|$b64_ip => google-oauth2|[withheld]" \
+  "auth0|c0000201 => auth0|[withheld]" \
+  "github|0xc0000201 => github|[withheld]" \
+  "auth0|3221225985 => auth0|[withheld]" \
+  "facebook|192.0.2.1 => facebook|[withheld]" \
+  "auth0|$(b64 'SYNTHETIC-PASSWORD' | tr -d '=') => auth0|[withheld]" \
+  "sms|SYNTHETICPASSWORD => sms|[withheld]" \
+  "auth0|$jwt_min => auth0|[withheld]" \
+  "oidc|$jwt_ws => oidc|[withheld]" \
+  "evilcorp|123 => [withheld]" \
+  "Auth0|$hex24 => [withheld]" \
+  "auth0|$hex24 => auth0|$hex24" \
+  "email|$hex24 => email|$hex24" \
+  "sms|$hex24 => sms|$hex24" \
+  "google-oauth2|109876543210987654321 => google-oauth2|109876543210987654321" \
+  "github|1234567 => github|1234567" \
+  "auth0|$(printf '%s' "$hex24" | tr 'a-f' 'A-F') => auth0|[withheld]" \
+  "google-oauth2|$(printf '1%.0s' $(seq 1 33)) => google-oauth2|[withheld]" \
+  "auth0|$hex24|extra => auth0|[withheld]" \
+  "samlp|corp|bob@example.org => samlp|[withheld]" \
+  "waad|tenant|abc => waad|[withheld]" \
+  "oidc|conn|123 => oidc|[withheld]" \
+  "ad|corp|jdoe => ad|[withheld]" \
+  "adfs|corp|jdoe => adfs|[withheld]" \
+  "okta|conn|00u1 => okta|[withheld]" \
+  "pingfederate|conn|x => pingfederate|[withheld]" \
+  "no-pipe-at-all => [withheld]"; do
+  input="${row%% => *}"
+  expected="${row##* => }"
+  # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+  got="$(jqf '$s | safe_user_id' --arg s "$input")"
+  if [ "$got" = "$expected" ]; then ok "user_id -> $expected"; else not_ok "user_id gave '$got', expected '$expected'"; fi
+done
 
 echo "== Base64 / JWT / per-field checks (values built at runtime)"
 # label|filter|input|expected
@@ -307,10 +400,10 @@ while IFS='	' read -r filter expected; do
   got="$(jqf "$filter")"
   if [ "$got" = "$expected" ]; then ok "$filter"; else not_ok "$filter gave '$got', expected '$expected'"; fi
 done <<'CASES'
-"password: \"SYNTHETIC FIRST SECOND\"" | safe_text	[withheld]
+"password: \"SYNTHETIC FIRST SECOND\"" | safe_text	password: [redacted]
 "{\"client_secret\":\"SYNTHETIC,TAIL\"}" | safe_text	[withheld]
 "x%2525252540example.com" | safe_text	[withheld]
-"auth0|x%2525252540example.com" | safe_user_id	[withheld]
+"auth0|x%2525252540example.com" | safe_user_id	auth0|[withheld]
 "Wrong email or password." | safe_text	Wrong email or password.
 "Café login" | safe_text	[withheld]
 "Café" | safe_name	[withheld]
@@ -322,14 +415,15 @@ null | safe_name	null
 null | redact	null
 null | safe_user_id	null
 "auth0|5f7c8ec7c33c6c004bbafe82" | safe_user_id	auth0|5f7c8ec7c33c6c004bbafe82
-"samlp|corp|bob@example.org" | safe_user_id	samlp|corp|[redacted-email]
-("samlp|corp|sample" + ([65312] | implode) + "example.com") | safe_user_id	[withheld]
+"samlp|corp|bob@example.org" | safe_user_id	samlp|[withheld]
+("samlp|corp|sample" + ([65312] | implode) + "example.com") | safe_user_id	samlp|[withheld]
+("auth0|" + ([65301] | implode) + "f7c8ec7c33c6c004bbafe82") | safe_user_id	auth0|[withheld]
 "{\"a\":\"b\"}" | safe_user_id	[withheld]
 " [1,2]" | safe_user_id	[withheld]
 12345 | safe_user_id	[withheld]
 {"id":"auth0|x"} | safe_user_id	[withheld]
-("auth0|" + ("a" * 200)) | safe_user_id	[withheld]
-"auth0|abc def" | safe_user_id	[withheld]
+("auth0|" + ("a" * 200)) | safe_user_id	auth0|[withheld]
+"auth0|abc def" | safe_user_id	auth0|[withheld]
 ("x" * 5000) | raw_cap | length	2048
 CASES
 

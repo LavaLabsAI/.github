@@ -136,7 +136,7 @@
     "log_id": "L19",
     "date": "not-a-date",
     "type": "pwd_leak",
-    "description": "Leaked password from 2001:0db8:0000:0000:0000:ff00:0042:8329 and ::1 at 12:30:45 via MAC aa:bb:cc:dd:ee:ff"
+    "description": "Leak seen from 2001:0db8:0000:0000:0000:ff00:0042:8329 and ::1 at 12:30:45 via MAC aa:bb:cc:dd:ee:ff"
   },
   {
     "log_id": "L20",
@@ -224,5 +224,14 @@
     "user_id": { "id": "auth0|nested" },
     "client_name": 12345,
     "connection": ["a", "b"]
+  },
+  {
+    "log_id": "L33",
+    "date": "2026-11-28T08:00:33.000Z",
+    "type": "limit_wc",
+    "description": "Login token: SYNTHETIC\r\nSYNTHETIC-TAIL more",
+    "client_name": "Web\nsession: SYNTHETIC\nSYNTHETIC-TAIL",
+    "connection": "ConnLINESEPpassword: SYNTHETICLINESEPSYNTHETIC-TAIL",
+    "user_id": "samlp|corp|SYNTHETIC"
   }
 ]

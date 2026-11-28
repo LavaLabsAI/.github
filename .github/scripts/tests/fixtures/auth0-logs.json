@@ -1,0 +1,173 @@
+[
+  {
+    "log_id": "90020261128000000001",
+    "date": "2026-11-28T08:00:01.123Z",
+    "type": "limit_wc",
+    "description": "Too many failed login attempts from 203.0.113.7 for alice@example.com",
+    "user_id": "auth0|5f7c8ec7c33c6c004bbafe82",
+    "user_name": "alice@example.com",
+    "client_id": "AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+    "client_name": "Lava Labs Web",
+    "connection_id": "con_AbCdEfGhIjKlMnOp",
+    "connection": "Username-Password-Authentication",
+    "ip": "8.8.8.8",
+    "hostname": "tenant.us.auth0.com",
+    "user_agent": "Mozilla/5.0",
+    "details": { "request": { "ip": "203.0.113.7" } }
+  },
+  {
+    "log_id": "90020261128000000002",
+    "date": "2026-11-28T08:00:02.000Z",
+    "type": "limit_mu",
+    "description": "IP 2606:4700::1111 was blocked",
+    "ip": "2606:4700::1111"
+  },
+  {
+    "log_id": "90020261128000000003",
+    "date": "2026-11-28T08:00:03.000Z",
+    "type": "limit_sul",
+    "ip": "10.1.2.3"
+  },
+  {
+    "log_id": "90020261128000000004",
+    "date": "2026-11-28T08:00:04.000Z",
+    "type": "pwd_leak",
+    "description": "Someone behind the IP address 127.0.0.1 attempted to login with a leaked password",
+    "user_id": "samlp|corp|bob@example.org",
+    "ip": "127.0.0.1"
+  },
+  {
+    "log_id": "90020261128000000005",
+    "date": "2026-11-28T08:00:05.000Z",
+    "type": "signup_pwd_leak",
+    "user_id": "google-oauth2|109876543210987654321",
+    "ip": "169.254.1.1"
+  },
+  {
+    "log_id": "90020261128000000006",
+    "date": "2026-11-28T08:00:06.000Z",
+    "type": "reset_pwd_leak",
+    "user_id": "google-oauth2|3221225985",
+    "ip": "fe80::1"
+  },
+  {
+    "log_id": "90020261128000000007",
+    "date": "2026-11-28T08:00:07.000Z",
+    "type": "fapi",
+    "description": "Failed API operation",
+    "ip": "203.0.113.5",
+    "details": { "request": { "method": "patch", "path": "/api/v2/clients" }, "response": { "statusCode": 403 } }
+  },
+  {
+    "log_id": "90020261128000000008",
+    "date": "2026-11-28T08:00:08.000Z",
+    "type": "sapi",
+    "client_name": "All Applications",
+    "details": { "request": { "method": "patch" }, "response": { "statusCode": 200 } }
+  },
+  {
+    "log_id": "90020261128000000009",
+    "date": "2026-11-28T08:00:09.000Z",
+    "type": "gd_tenant_update"
+  },
+  {
+    "log_id": "90020261128000000010",
+    "date": "2026-11-28T08:00:10.000Z",
+    "type": "fp",
+    "client_name": "All Applications",
+    "user_id": "auth0|5f7c8ec7c33c6c004bbafe83"
+  },
+  {
+    "log_id": "90020261128000000011",
+    "date": "2026-11-28T08:00:11.000Z",
+    "type": "fs",
+    "connection": "https://manage.auth0.com/"
+  },
+  {
+    "log_id": "90020261128000000012",
+    "date": "2026-11-28T08:00:12.000Z",
+    "type": "f",
+    "client_name": "Auth0 Dashboard"
+  },
+  {
+    "log_id": "90020261128000000013",
+    "date": "2026-11-28T08:00:13.000Z",
+    "type": "fu",
+    "client_name": "manage.auth0.com"
+  },
+  {
+    "log_id": "90020261128000000014",
+    "date": "2026-11-28T08:00:14.000Z",
+    "type": "fp",
+    "client_name": "Lava Labs Web"
+  },
+  {
+    "log_id": "90020261128000000015",
+    "date": "2026-11-28T08:00:15.000Z",
+    "type": "fp",
+    "client_name": "Dev Dashboard"
+  },
+  {
+    "log_id": "90020261128000000016",
+    "date": "2026-11-28T08:00:16.000Z",
+    "type": "s",
+    "client_name": "All Applications"
+  },
+  {
+    "log_id": "90020261128000000017",
+    "date": "2026-11-28T08:00:17.000Z",
+    "type": "mgmt_api_read"
+  },
+  {
+    "log_id": "90020261128000000018",
+    "date": "2026-11-28T08:00:18.000Z",
+    "type": "sapi",
+    "details": { "request": { "method": "DELETE" }, "response": { "statusCode": "500" } }
+  },
+  {
+    "log_id": "90020261128000000019",
+    "date": "not-a-date",
+    "type": "limit_wc"
+  },
+  {
+    "date": "2026-11-28T08:00:20.000Z",
+    "type": "limit_wc"
+  },
+  {
+    "log_id": "L21",
+    "date": "2026-11-28T08:00:21.000Z",
+    "type": "limit_wc"
+  },
+  {
+    "log_id": "90020261128000000022",
+    "date": "2026-11-28T08:00:22.000Z",
+    "type": "fapi",
+    "details": { "request": { "method": "TRACE" }, "response": { "statusCode": "700" } }
+  },
+  {
+    "log_id": "90020261128000000023",
+    "date": "2026-11-28T08:00:23.000Z",
+    "type": "limit_wc",
+    "user_id": 12345,
+    "client_id": "short",
+    "connection_id": "con_short",
+    "ip": "not-an-ip"
+  },
+  {
+    "log_id": "90020261128000000024",
+    "date": "2026-11-28T08:00:24.000Z",
+    "type": "limit_wc",
+    "user_id": "github|1234567",
+    "ip": "::ffff:192.168.1.1"
+  },
+  {
+    "log_id": "90020261128000000025",
+    "date": "2026-11-28T08:00:25.000Z",
+    "type": "fapi"
+  },
+  {
+    "log_id": "90020261128000000026",
+    "date": "2026-02-30T00:00:00Z",
+    "type": "limit_wc"
+  }
+]

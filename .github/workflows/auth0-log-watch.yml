@@ -1,0 +1,81 @@
+# Auth0 log watch (LAV-258).
+#
+# Every 10 minutes, reads new Auth0 tenant logs and sends PagerDuty Events API
+# v2 triggers for brute-force blocks, breached passwords, failed Management API
+# operations, MFA tenant setting changes and failed Dashboard logins/signups.
+# Alerts carry structured, validated fields only, with no free text from the
+# log (see .github/scripts/README.md): .github/scripts/auth0-log-filter.jq
+# Paging and checkpointing: .github/scripts/auth0-log-watch.sh
+#
+# Secrets (if any is missing the run logs a notice and succeeds):
+#   AUTH0_DOMAIN, AUTH0_LOGWATCH_CLIENT_ID, AUTH0_LOGWATCH_CLIENT_SECRET,
+#   PD_KEY_AUTH0
+#
+# The checkpoint (last log_id handled) lives in actions/cache. A new cache
+# entry is saved only when it moves; restore picks the newest entry.
+
+name: Auth0 log watch
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      reset_checkpoint:
+        description: Ignore the saved checkpoint and start from the newest log (sends no alerts this run)
+        type: boolean
+        default: false
+
+# No token scopes by default; the job below asks only for what it needs.
+permissions: {}
+
+# One run at a time. A run in progress is never cancelled (it may be mid-alert
+# with an unsaved checkpoint); at most one newer run waits, so runs don't pile up.
+concurrency:
+  group: auth0-log-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Check Auth0 logs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # checkout only; actions/cache does not use GITHUB_TOKEN
+    steps:
+      - name: Check out the watch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore checkpoint
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .auth0-logwatch
+          key: auth0-logwatch-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: auth0-logwatch-
+
+      - name: Read Auth0 logs and alert PagerDuty
+        id: watch
+        env:
+          AUTH0_DOMAIN: ${{ secrets.AUTH0_DOMAIN }}
+          AUTH0_LOGWATCH_CLIENT_ID: ${{ secrets.AUTH0_LOGWATCH_CLIENT_ID }}
+          AUTH0_LOGWATCH_CLIENT_SECRET: ${{ secrets.AUTH0_LOGWATCH_CLIENT_SECRET }}
+          PD_KEY_AUTH0: ${{ secrets.PD_KEY_AUTH0 }}
+          AUTH0_LOGWATCH_STATE_DIR: .auth0-logwatch
+          AUTH0_LOGWATCH_RESET: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_checkpoint && '1' || '0' }}
+        # The script stops starting new requests after 150 s on its own. The
+        # timeout is a backstop: if it is ever killed mid-page, the step fails
+        # (not cancelled), and the progress the script already wrote to the
+        # checkpoint file is still saved by the next step.
+        run: timeout --kill-after=10s 225s bash .github/scripts/auth0-log-watch.sh
+
+      # Saves progress even when the watch step failed part-way (for example a
+      # PagerDuty error after some alerts went out); the script never moves the
+      # checkpoint past an alert that was not accepted.
+      - name: Save checkpoint
+        if: ${{ !cancelled() && steps.watch.outputs.checkpoint_changed == 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .auth0-logwatch
+          key: auth0-logwatch-${{ github.run_id }}-${{ github.run_attempt }}

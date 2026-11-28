@@ -1,0 +1,44 @@
+# Site-down health check (LAV-258).
+#
+# Every 5 minutes, checks the public sites and sends PagerDuty Events API v2
+# events: trigger when a site is down, resolve when it is up. The job fails
+# when any site is down, after all alerts are sent.
+#
+# Logic lives in .github/scripts/site-health.sh so it can be run locally.
+# Secrets (optional; a missing one only skips alerts for that site):
+#   PD_KEY_LAVALABS_SITE, PD_KEY_DEV_DASHBOARD, PD_KEY_T2DO
+
+name: Site health
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+# No token scopes by default; the job below asks only for what it needs.
+permissions: {}
+
+# Never let 5-minute runs stack up: a new run replaces one still in progress.
+concurrency:
+  group: site-health
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check sites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # checkout only
+    steps:
+      - name: Check out the check script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check sites and notify PagerDuty
+        env:
+          PD_KEY_LAVALABS_SITE: ${{ secrets.PD_KEY_LAVALABS_SITE }}
+          PD_KEY_DEV_DASHBOARD: ${{ secrets.PD_KEY_DEV_DASHBOARD }}
+          PD_KEY_T2DO: ${{ secrets.PD_KEY_T2DO }}
+        run: bash .github/scripts/site-health.sh

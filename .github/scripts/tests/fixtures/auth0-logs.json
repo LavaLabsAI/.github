@@ -169,5 +169,24 @@
     "date": "2026-11-28T08:00:24.000Z",
     "type": "limit_wc",
     "description": "No log_id on this one"
+  },
+  {
+    "log_id": "L25",
+    "date": "2026-11-28T08:00:25.000Z",
+    "type": "fapi",
+    "description": "Rejected password: \"SYNTHETIC FIRST SECOND\" body {\"client_secret\":\"SYNTHETIC,TAIL\"}"
+  },
+  {
+    "log_id": "L26",
+    "date": "2026-11-28T08:00:26.000Z",
+    "type": "limit_wc",
+    "description": "\"sample\\\"local\"@example.com from 2001%3Adb8%3A%3A1 and user%40example.com and userBACKSLASHu0040example.com via 192%2E0%2E2%2E77",
+    "user_id": "samlp|corp|carolBACKSLASHu0040example.com"
+  },
+  {
+    "log_id": "L27",
+    "date": "2026-11-28T08:00:27.000Z",
+    "type": "pwd_leak",
+    "description": "Blocked google-oauth2|109876543210 and auth0|5f7c8ec7c33c6c004bbafe99 from 203.0.113.5"
   }
 ]

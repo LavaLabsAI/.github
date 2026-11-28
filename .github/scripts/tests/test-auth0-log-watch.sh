@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Offline integration tests for auth0-log-watch.sh (LAV-258).
 #
-# A stub "curl" first on PATH answers every request from local files. Nothing
-# reaches the network: the stub never calls the real curl, and the test stops
-# if "curl" does not resolve to the stub. Checks paging, the checkpoint (first
+# The shared stub "curl" (tests/curl-stub.sh), first on PATH, answers every
+# request from local files. Nothing reaches the network: the stub never calls
+# the real curl, and the test stops if "curl" does not resolve to the stub.
+# Scripts run under "$BASH", the same bash that runs this test. Checks paging, the checkpoint (first
 # run, advance, hold on alert failure, resume), the scope rule, error handling,
 # the time budget, and that no secret ever appears in curl's argv or the log.
 #
@@ -24,71 +25,8 @@ trap cleanup EXIT
 stub_dir="$tmp/bin"
 mkdir -p "$stub_dir"
 
-# ---------------------------------------------------------------------------
-# The curl stub. State lives in $STUB_STATE.
-# ---------------------------------------------------------------------------
-cat >"$stub_dir/curl" <<'STUB'
-#!/usr/bin/env bash
-# curl stub for tests. Never touches the network.
-set -u
-state="${STUB_STATE:?}"
-printf '%s\n' "$*" >>"$state/argv.log"
-out="" wout="" url=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --output) out="$2"; shift 2 ;;
-    --write-out) wout="$2"; shift 2 ;;
-    --config | --data-binary | --max-time | --connect-timeout | --header | --user-agent | --proto) shift 2 ;;
-    -*) shift ;;
-    *) url="$1"; shift ;;
-  esac
-done
-stdin="$(cat)"
-printf '%s\n' "$url" >>"$state/requests.log"
-code=200
-body='[]'
-case "$url" in
-  https://tenant.example.test/oauth/token)
-    printf '%s' "$stdin" >"$state/token-request.json"
-    code="$(cat "$state/token-status" 2>/dev/null || echo 200)"
-    body="$(cat "$state/token-response.json")"
-    ;;
-  https://tenant.example.test/api/v2/logs\?sort=*)
-    printf '%s' "$stdin" >>"$state/auth-config.txt"
-    body='[{"log_id":"L00"}]'
-    ;;
-  https://tenant.example.test/api/v2/logs\?from=*)
-    printf '%s' "$stdin" >>"$state/auth-config.txt"
-    from="${url#*from=}"
-    from="${from%%&*}"
-    [ -f "$state/status-$from" ] && code="$(cat "$state/status-$from")"
-    [ -f "$state/pages/$from.json" ] && body="$(cat "$state/pages/$from.json")"
-    ;;
-  https://events.pagerduty.com/v2/enqueue)
-    n=$(($(cat "$state/pd-count" 2>/dev/null || echo 0) + 1))
-    echo "$n" >"$state/pd-count"
-    printf '%s' "$stdin" >"$state/pd-$n.json"
-    if [ "$(printf '%s' "$stdin" | jq -r .dedup_key)" = "${STUB_PD_FAIL_DEDUP:-}" ]; then
-      code=500
-      body='{"status":"error"}'
-    else
-      code=202
-      body='{"status":"success","message":"Event processed"}'
-    fi
-    ;;
-  *)
-    code=000
-    body=""
-    ;;
-esac
-if [ -n "$out" ]; then printf '%s' "$body" >"$out"; else printf '%s' "$body"; fi
-case "$wout" in
-  '\n%{http_code}') printf '\n%s' "$code" ;;
-  '%{http_code}') printf '%s' "$code" ;;
-esac
-[ "$code" = "000" ] && exit 6
-exit 0
-STUB
+# The shared curl stub (tests/curl-stub.sh). State lives in $STUB_STATE.
+cp "$tests_dir/curl-stub.sh" "$stub_dir/curl" || exit 2
 chmod +x "$stub_dir/curl"
 
 if [ "$(PATH="$stub_dir:$PATH" command -v curl)" != "$stub_dir/curl" ]; then
@@ -164,7 +102,7 @@ run_watch() {
     AUTH0_DOMAIN=tenant.example.test AUTH0_LOGWATCH_CLIENT_ID=test-client-id \
     AUTH0_LOGWATCH_CLIENT_SECRET="$CLIENT_SECRET" PD_KEY_AUTH0="$ROUTING_KEY" \
     AUTH0_LOGWATCH_STATE_DIR="$case_dir/state" GITHUB_OUTPUT="$case_dir/output.txt" \
-    "$@" bash "$watch" 2>&1 </dev/null)"
+    "$@" "$BASH" "$watch" 2>&1 </dev/null)"
   rc=$?
 }
 
@@ -180,6 +118,7 @@ requests_match() { # <pattern> <expected count>
 }
 pd_events_clean() { ! cat "$case_dir"/stub/pd-*.json | grep -E -q '@|203\.0\.113|2001:db8'; }
 out_has() { printf '%s' "$out" | grep -q -- "$1"; }
+not_in_out() { ! printf '%s' "$out" | grep -F -q -- "$1"; }
 # No secret in curl argv or in the script's output.
 no_secret_leaks() {
   local s
@@ -245,7 +184,7 @@ jq -n -c --arg t "$TOKEN" '{access_token: $t, scope: "read:logs update:clients"}
 run_watch
 expect "extra scope -> exit 1" [ "$rc" -eq 1 ]
 expect "error does not name the scopes (public log)" out_has 'The token has scopes other than read:logs (names not logged'
-expect "scope names not printed" bash -c "! printf '%s' \"\$1\" | grep -q update:clients" _ "$out"
+expect "scope names not printed" not_in_out update:clients
 expect "no logs requested" requests_match 'api/v2/logs' 0
 expect "checkpoint untouched" checkpoint_is L00
 expect "no checkpoint_changed output" no_changed_flag

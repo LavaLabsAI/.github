@@ -49,7 +49,12 @@ case "$url" in
     n=$(($(cat "$state/pd-count" 2>/dev/null || echo 0) + 1))
     echo "$n" >"$state/pd-count"
     printf '%s' "$stdin" >"$state/pd-$n.json"
-    if [ "$(printf '%s' "$stdin" | jq -r .dedup_key)" = "${STUB_PD_FAIL_DEDUP:-}" ]; then
+    dedup="$(printf '%s' "$stdin" | jq -r .dedup_key)"
+    # STUB_PD_HANG_DEDUP: hang on this alert, to test a run killed mid-page.
+    if [ -n "${STUB_PD_HANG_DEDUP:-}" ] && [ "$dedup" = "$STUB_PD_HANG_DEDUP" ]; then
+      sleep "${STUB_PD_HANG_SECONDS:-5}"
+    fi
+    if [ "$dedup" = "${STUB_PD_FAIL_DEDUP:-}" ]; then
       code=500
       body='{"status":"error"}'
     else

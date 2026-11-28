@@ -46,9 +46,12 @@ def credential_keys:
   "password|passwd|pwd|secret|client_secret|api_key|apikey|token|access_token|refresh_token|id_token|authorization";
 
 # Bearer/Basic credentials, JWTs, credential query parameters, and
-# credential key/value pairs. A quoted value is redacted whole, including
-# spaces, commas, semicolons and escaped quotes, in both `key: "..."` and
-# JSON `"key":"..."` forms; an unterminated quote is redacted to the end.
+# credential key/value pairs (`key: value`, `key=value`, JSON `"key":"value"`):
+#   - a quoted value is redacted whole, up to its closing quote (spaces,
+#     commas, semicolons and escaped quotes included);
+#   - an unterminated quote is redacted to the end of the text;
+#   - an unquoted value is redacted to the end of the line, because an
+#     unquoted value has no reliable end (`password: A B,C` -> `password: [redacted]`).
 def redact_secrets:
   credential_keys as $keys
   | gsub("(?i)(?<k>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+"; "\(.k) [redacted-token]")
@@ -57,7 +60,7 @@ def redact_secrets:
   | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)\"(?:[^\"\\\\]|\\\\.)*\""; "\(.k)\"[redacted]\"")
   | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)'(?:[^'\\\\]|\\\\.)*'"; "\(.k)'[redacted]'")
   | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)[\"'][^\"']*$"; "\(.k)[redacted]")
-  | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)[^\\s\"',;&]+"; "\(.k)[redacted]");
+  | gsub("(?i)(?<k>\\b(" + $keys + ")\\b[\"']?\\s*[:=]\\s*)[^\\s\"'][^\\n]*"; "\(.k)[redacted]");
 
 def redact_emails:
   # Quoted local parts, including escaped quotes ("sample\"local"@example.com) ...
@@ -97,28 +100,91 @@ def redact_text:
   else tostring | decode_escapes | redact_secrets | redact_user_ids | redact_emails | redact_ipv6 | redact_ipv4
   end;
 
-# True if something that could still hide an email, IP or credential is left
-# after decoding and redaction.
-def residual_risk:
-  test("@|%[0-9A-Fa-f]{2}|\\\\[uUxX]|&#|&[A-Za-z]+;");
+# --- Strict output checks (fail closed) --------------------------------------
+# Every forwarded field must be a string, pure ASCII, match a strict per-field
+# character set, be length-capped, and not look Base64- or JWT-encoded.
+# Anything else becomes the fixed placeholder "[withheld]".
 
-# Free text that is safe to forward, or null if empty. After redaction the
-# text must be plain ASCII from a short allowlist (no @ % \ & | " < > { } or
-# control characters); otherwise it is withheld. Capped at 500 characters.
+# Hard cap on any raw string BEFORE decoding or regex work, so one huge log
+# entry cannot stall the filter (decoding 1 MiB of %2540 took over 60 s).
+# Objects and arrays are replaced by a small marker; they are never forwarded.
+def raw_cap:
+  if type == "string" then .[0:2048]
+  elif type == "object" or type == "array" then {non_string: true}
+  else . end;
+
+# Our own placeholders (with any `key=` / `key: ` in front of them), removed
+# before the encoded-text checks below.
+def strip_placeholders:
+  gsub("[A-Za-z0-9_]+[\"']?\\s*[:=]\\s*[\"']?\\[redacted\\][\"']?"; " ")
+  | gsub("\\[(redacted|redacted-token|redacted-email|redacted-ip|redacted-user-id)\\]"; " ");
+
+# Looks like Base64 or base64url (an encoded email, IP or password): a run of
+# 16+ alphabet characters, a padded Base64 token (4-character groups ending in
+# = or ==), a run of 8+ that mixes letters and digits, or a run of 8+ with a
+# lowercase letter directly before an uppercase one. Ordinary words rarely
+# match; when they do, the text is withheld.
+def looks_base64:
+  strip_placeholders
+  | test("[A-Za-z0-9+/_-]{16,}")
+    or test("(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/_-]{4})+(?:[A-Za-z0-9+/_-]{2}==|[A-Za-z0-9+/_-]{3}=)(?![A-Za-z0-9+/=_-])")
+    or test("(?=[A-Za-z0-9+/_-]*[0-9])(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{8,}")
+    or test("(?=[A-Za-z0-9+/_-]*[a-z][A-Z])[A-Za-z0-9+/_-]{8,}");
+
+# Three dot-separated base64url segments: a JWT whatever its prefix (not only
+# eyJ), including an unsigned one with an empty signature (eyB9.e30.). It also
+# matches dotted host names such as manage.auth0.com, which are withheld too.
+def looks_jwt:
+  strip_placeholders
+  | test("[A-Za-z0-9_-]{2,}\\.[A-Za-z0-9_-]{2,}\\.[A-Za-z0-9_-]*");
+
+def looks_encoded: looks_base64 or looks_jwt;
+
+# Collapses whitespace after redaction (redaction is line-aware, so it runs first).
+def squash: gsub("\\s+"; " ") | gsub("^ | $"; "");
+
+# Description: decoded, redacted, then allowlisted ASCII, not encoded-looking,
+# at most 500 characters (longer text is cut, with "...").
 def safe_text:
   if . == null then null
-  else (redact_text | gsub("\\s+"; " ") | gsub("^ | $"; "")) as $t
+  elif type != "string" then "[withheld]"
+  else (raw_cap | redact_text | squash) as $t
   | if $t == "" then null
-    elif ($t | test("^[A-Za-z0-9 .,:;!?'()\\[\\]/_+=#*-]*$")) then
-      (if ($t | length) > 500 then $t[0:497] + "..." else $t end)
-    else "[withheld: could not be safely redacted]"
+    elif ($t | test("^[A-Za-z0-9 .,:;!?'()\\[\\]/_+=#*-]*$") | not) or ($t | looks_encoded) then "[withheld]"
+    elif ($t | length) > 500 then $t[0:497] + "..."
+    else $t
     end
   end;
 
-# user_id after redaction, or "[withheld]" if anything encoded is left.
+# client_name and connection: same pipeline, a narrower character set, and
+# at most 128 characters (longer values are withheld, not cut).
+def safe_name:
+  if . == null then null
+  elif type != "string" then "[withheld]"
+  else (raw_cap | redact_text | squash) as $t
+  | if $t == "" then null
+    elif ($t | length) > 128
+      or ($t | test("^[A-Za-z0-9 ._:/()'\\[\\]-]*$") | not)
+      or ($t | looks_encoded) then "[withheld]"
+    else $t
+    end
+  end;
+
+# user_id: a string of at most 128 ASCII characters from [A-Za-z0-9_.|:-]
+# after decoding and redaction. An embedded email is shown as
+# [redacted-email] (samlp|corp|[redacted-email]); anything else that does not
+# fit (fullwidth @, a stringified object, spaces, overlong) is withheld.
 def safe_user_id:
   if . == null then null
-  else redact as $u | if ($u | residual_risk) then "[withheld]" else $u end
+  elif type != "string" then "[withheld]"
+  else raw_cap as $raw
+  | if ($raw | test("^\\s*[\\[{]")) then "[withheld]"
+    else ($raw | redact) as $u
+    | ($u | gsub("\\[redacted-email\\]"; "")) as $rest
+    | if ($u | length) > 128 or ($rest | test("^[A-Za-z0-9_.|:-]+$") | not) then "[withheld]"
+      else $u
+      end
+    end
   end;
 
 # --- Classification ---------------------------------------------------------
@@ -205,9 +271,9 @@ def valid_log_id:
 
 # The trigger event for one log, or null if the log should not page.
 # Only these fields leave the log: type, date and log_id; and, in
-# custom_details only, the sanitized description, client_name and connection
-# (safe_text) and the redacted user_id (safe_user_id). The raw log is never
-# included.
+# custom_details only, the sanitized description (safe_text), client_name and
+# connection (safe_name) and the redacted user_id (safe_user_id). The raw log
+# is never included.
 # Auth0's schema requires log_id; if one is ever missing or malformed, the
 # dedup_key falls back to the log's date and type so retries still dedupe.
 def to_alert($source):
@@ -234,8 +300,8 @@ def to_alert($source):
           category: $class.category,
           description: ($log.description | safe_text),
           user_id: ($log.user_id | safe_user_id),
-          client_name: ($log.client_name | safe_text),
-          connection: ($log.connection | safe_text)
+          client_name: ($log.client_name | safe_name),
+          connection: ($log.connection | safe_name)
         }
       }
       + (if ($log.date | iso_date) then {timestamp: $log.date} else {} end)),
@@ -247,9 +313,24 @@ def to_alert($source):
 # JSON|null>" when the log_id is missing or malformed (the caller sends the
 # alert but cannot checkpoint at that log). The first two words are never
 # empty, so `read kind id alert` cannot shift fields.
+# Keeps only the fields the filter reads, each capped by raw_cap before any
+# regex work, so per-entry time is bounded however large the raw entry is.
+def trim_entry:
+  (if type == "object" then . else {} end) as $e
+  | {
+      log_id: ($e.log_id | raw_cap),
+      type: ($e.type | raw_cap),
+      date: ($e.date | raw_cap),
+      description: ($e.description | raw_cap),
+      user_id: ($e.user_id | raw_cap),
+      client_name: ($e.client_name | raw_cap),
+      connection: ($e.connection | raw_cap),
+      details: {response: {statusCode: ((try $e.details.response.statusCode catch null) | raw_cap)}}
+    };
+
 def alert_lines($source):
   if type != "array" then error("expected a JSON array of Auth0 log events") else . end
   | .[]
-  | (if type == "object" then . else {} end)
+  | trim_entry
   | valid_log_id as $id
   | (if $id != null then "ok \($id)" else "noid -" end) + " " + (to_alert($source) | tojson);

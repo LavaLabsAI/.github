@@ -17,6 +17,8 @@ watch="$(cd "$tests_dir/.." && pwd)/auth0-log-watch.sh"
 
 tmp="$(mktemp -d)" || exit 2
 cleanup() {
+  # Leftovers of a run killed on purpose (jq, the stub) reference $tmp.
+  if command -v pkill >/dev/null 2>&1; then pkill -f -- "$tmp" 2>/dev/null; fi
   find "$tmp" -type f -delete 2>/dev/null
   find "$tmp" -depth -type d -exec rmdir {} \; 2>/dev/null
 }
@@ -104,6 +106,30 @@ run_watch() {
     AUTH0_LOGWATCH_STATE_DIR="$case_dir/state" GITHUB_OUTPUT="$case_dir/output.txt" \
     "$@" "$BASH" "$watch" 2>&1 </dev/null)"
   rc=$?
+}
+
+# run_watch_limited <seconds> [extra env assignments...]: like run_watch, but
+# the watcher is killed (rc 143) if it runs longer than <seconds>. Its temp
+# files go under $case_dir so leftovers of a killed run can be found.
+run_watch_limited() {
+  local limit="$1" pid dog
+  shift
+  mkdir -p "$case_dir/tmpdir"
+  env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS \
+    PATH="$stub_dir:$PATH" STUB_STATE="$case_dir/stub" TMPDIR="$case_dir/tmpdir" \
+    AUTH0_DOMAIN=tenant.example.test AUTH0_LOGWATCH_CLIENT_ID=test-client-id \
+    AUTH0_LOGWATCH_CLIENT_SECRET="$CLIENT_SECRET" PD_KEY_AUTH0="$ROUTING_KEY" \
+    AUTH0_LOGWATCH_STATE_DIR="$case_dir/state" GITHUB_OUTPUT="$case_dir/output.txt" \
+    "$@" "$BASH" "$watch" >"$case_dir/out.txt" 2>&1 </dev/null &
+  pid=$!
+  (sleep "$limit" && kill -TERM "$pid" 2>/dev/null) &
+  dog=$!
+  wait "$pid"
+  rc=$?
+  kill "$dog" 2>/dev/null
+  out="$(cat "$case_dir/out.txt")"
+  if command -v pkill >/dev/null 2>&1; then pkill -f -- "$case_dir" 2>/dev/null; fi
+  return 0
 }
 
 checkpoint_is() { [ "$(cat "$case_dir/state/checkpoint" 2>/dev/null)" = "$1" ]; }
@@ -252,6 +278,37 @@ set_checkpoint P100
 run_watch AUTH0_LOGWATCH_RESET=1
 expect "reset -> re-baselines to the newest log" checkpoint_is L00
 expect "reset -> no alerts" pd_count_is 0
+
+echo "== huge entry cannot stall a page (R3 P2)"
+new_case huge
+set_checkpoint L00
+jq -n -c --argjson n 209716 '[
+    {log_id: "H01", type: "limit_wc", date: "2026-11-28T08:00:00.000Z", description: ("%2540" * $n), user_id: ("%2540" * $n)},
+    {log_id: "N01", type: "pwd_leak", date: "2026-11-28T08:00:01.000Z", description: "Leaked password"},
+    {log_id: "N02", type: "s", date: "2026-11-28T08:00:02.000Z"},
+    {log_id: "N03", type: "gd_tenant_update", date: "2026-11-28T08:00:03.000Z"}
+  ]' >"$case_dir/stub/pages/L00.json"
+run_watch_limited 30 AUTH0_LOGWATCH_TIME_BUDGET=2
+expect "1 MiB entry + 2s budget: run finishes, exit 0" [ "$rc" -eq 0 ]
+expect "1 MiB entry + 2s budget: the normal entries are alerted too" dedups_are "auth0-H01 auth0-N01 auth0-N03"
+expect "1 MiB entry + 2s budget: checkpoint moves past L00 to N03" checkpoint_is N03
+expect "1 MiB entry: its fields are withheld in the alert" \
+  jq -e '.payload.custom_details.description == "[withheld]" and .payload.custom_details.user_id == "[withheld]"' "$case_dir/stub/pd-1.json"
+
+echo "== a run killed mid-page keeps its progress (R3 P2)"
+new_case killed
+set_checkpoint L00
+{
+  log K01 limit_wc "Blocked"
+  log K02 s
+  log K03 pwd_leak "Leaked password"
+  log K04 s
+} | jq -s -c . >"$case_dir/stub/pages/L00.json"
+run_watch_limited 4 STUB_PD_HANG_DEDUP=auth0-K03 STUB_PD_HANG_SECONDS=8
+expect "the run was killed while PagerDuty hung on K03" [ "$rc" -eq 143 ]
+expect "K01 was alerted before the hang" jq -e '.dedup_key == "auth0-K01"' "$case_dir/stub/pd-1.json"
+expect "the checkpoint file already holds K02 (past alerted K01, before unsent K03)" checkpoint_is K02
+expect "checkpoint_changed=true was already written" changed_flag
 
 new_case actionsmask
 run_watch GITHUB_ACTIONS=true

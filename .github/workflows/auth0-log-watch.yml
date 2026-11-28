@@ -63,7 +63,11 @@ jobs:
           PD_KEY_AUTH0: ${{ secrets.PD_KEY_AUTH0 }}
           AUTH0_LOGWATCH_STATE_DIR: .auth0-logwatch
           AUTH0_LOGWATCH_RESET: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_checkpoint && '1' || '0' }}
-        run: bash .github/scripts/auth0-log-watch.sh
+        # The script stops starting new requests after 150 s on its own. The
+        # timeout is a backstop: if it is ever killed mid-page, the step fails
+        # (not cancelled), and the progress the script already wrote to the
+        # checkpoint file is still saved by the next step.
+        run: timeout --kill-after=10s 225s bash .github/scripts/auth0-log-watch.sh
 
       # Saves progress even when the watch step failed part-way (for example a
       # PagerDuty error after some alerts went out); the script never moves the

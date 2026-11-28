@@ -188,5 +188,41 @@
     "date": "2026-11-28T08:00:27.000Z",
     "type": "pwd_leak",
     "description": "Blocked google-oauth2|109876543210 and auth0|5f7c8ec7c33c6c004bbafe99 from 203.0.113.5"
+  },
+  {
+    "log_id": "L28",
+    "date": "2026-11-28T08:00:28.000Z",
+    "type": "fapi",
+    "description": "Rejected password: SYNTHETIC FIRST SECOND"
+  },
+  {
+    "log_id": "L29",
+    "date": "2026-11-28T08:00:29.000Z",
+    "type": "fapi",
+    "description": "Login with password=SYNTHETIC,TAIL"
+  },
+  {
+    "log_id": "L30",
+    "date": "2026-11-28T08:00:30.000Z",
+    "type": "limit_wc",
+    "description": "Blocked B64IP_PLACEHOLDER",
+    "client_name": "B64EMAIL_PLACEHOLDER",
+    "connection": "JWTMIN_PLACEHOLDER"
+  },
+  {
+    "log_id": "L31",
+    "date": "2026-11-28T08:00:31.000Z",
+    "type": "limit_wc",
+    "description": "Fullwidth case",
+    "user_id": "samlp|corp|sampleFULLWIDTH_ATexample.com"
+  },
+  {
+    "log_id": "L32",
+    "date": "2026-11-28T08:00:32.000Z",
+    "type": "limit_wc",
+    "description": "Non-string fields",
+    "user_id": { "id": "auth0|nested" },
+    "client_name": 12345,
+    "connection": ["a", "b"]
   }
 ]

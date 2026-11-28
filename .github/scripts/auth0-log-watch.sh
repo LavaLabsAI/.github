@@ -26,7 +26,8 @@
 #   AUTH0_DOMAIN, AUTH0_LOGWATCH_CLIENT_ID, AUTH0_LOGWATCH_CLIENT_SECRET
 #   PD_KEY_AUTH0                  PagerDuty Events API v2 routing key
 #   AUTH0_LOGWATCH_STATE_DIR      checkpoint directory (default .auth0-logwatch)
-#   AUTH0_LOGWATCH_TIME_BUDGET    seconds before no new request starts (default 180)
+#   AUTH0_LOGWATCH_TIME_BUDGET    seconds before no new request starts (default 150;
+#                                 the workflow also kills the script at 225 s)
 #   AUTH0_LOGWATCH_MAX_PAGES      page limit per run (default 50)
 #   AUTH0_LOGWATCH_RESET=1        ignore the saved checkpoint (start from now)
 #
@@ -45,7 +46,7 @@ readonly TAKE=100
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 state_dir="${AUTH0_LOGWATCH_STATE_DIR:-.auth0-logwatch}"
 checkpoint_file="$state_dir/checkpoint"
-time_budget="${AUTH0_LOGWATCH_TIME_BUDGET:-180}"
+time_budget="${AUTH0_LOGWATCH_TIME_BUDGET:-150}"
 max_pages="${AUTH0_LOGWATCH_MAX_PAGES:-50}"
 reset="${AUTH0_LOGWATCH_RESET:-0}"
 
@@ -101,7 +102,8 @@ if ! [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
   exit 1
 fi
 
-work_dir="$(mktemp -d)" || {
+# An explicit template, so TMPDIR is honoured on macOS too.
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/auth0-logwatch.XXXXXX")" || {
   echo "::error::mktemp failed"
   exit 1
 }
@@ -290,6 +292,32 @@ pd_send() {
 }
 
 current="$checkpoint"
+saved="$checkpoint"
+changed_reported=0
+
+# Writes the checkpoint file (and, once, checkpoint_changed=true) if it moved.
+save_progress() {
+  if [ "$current" = "$saved" ]; then
+    return 0
+  fi
+  if ! save_checkpoint "$current"; then
+    echo "::error::Could not save the checkpoint."
+    return 1
+  fi
+  saved="$current"
+  if [ "$changed_reported" -eq 0 ]; then
+    set_output checkpoint_changed true
+    changed_reported=1
+  fi
+}
+
+# Progress is saved as it is made, not only at the end: before each alert
+# (covering the logs read so far), after each accepted alert, and at the end
+# of each page. If the run is killed mid-page (the workflow wraps it in
+# `timeout`), the checkpoint file and output already cover every alerted log,
+# and the workflow's save step persists them for the next run.
+checkpoint_progress() { save_progress; }
+
 pages=0
 processed=0
 alerts=0
@@ -354,6 +382,10 @@ while :; do
         stop_reason="time budget reached"
         break 2
       fi
+      if ! checkpoint_progress; then
+        failed=1
+        break 2
+      fi
       if ! pd_send "$alert"; then
         failed=1
         break 2
@@ -366,20 +398,23 @@ while :; do
       current="$log_id"
     fi
     processed=$((processed + 1))
+    if [ "$alert" != "null" ] && ! checkpoint_progress; then
+      failed=1
+      break 2
+    fi
   done 3<"$lines_file"
 
+  if ! checkpoint_progress; then
+    failed=1
+    break
+  fi
   if [ "$count" -lt "$TAKE" ]; then
     break
   fi
 done
 
-if [ "$current" != "$checkpoint" ]; then
-  if save_checkpoint "$current"; then
-    set_output checkpoint_changed true
-  else
-    echo "::error::Could not save the checkpoint."
-    failed=1
-  fi
+if ! save_progress; then
+  failed=1
 fi
 
 # The alert count is deliberately not logged: Actions logs here are public.

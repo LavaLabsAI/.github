@@ -57,15 +57,36 @@ jqf() {
 # runtime and never sit in this file literally.
 bs="\\"
 
-# The long-description case: 2,000 characters, then an email at the very end.
-long="$(printf 'x%.0s' $(seq 1 2000)) dave@example.com"
+# The long-description case: 2,800 characters of words, then an email at the
+# very end (beyond the 2,048-character raw cap).
+long="$(printf 'blocked login %.0s' $(seq 1 200)) dave@example.com"
 # A JWT-shaped test value, assembled at runtime so no token-like literal sits
 # in the repo (secret scanners flag those).
 jwt="$(printf '%s.%s.%s' "eyJ""hbGciOiJIUzI1NiJ9" "eyJ""zdWIiOiJqb2huIn0" "c2lnbmF0""dXJl")"
-jq --arg long "$long" --arg jwt "$jwt" --arg bs "$bs" 'map(
+# Base64 / base64url test values, built at runtime from synthetic inputs.
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+b64url() { printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '=\n'; }
+b64_email="$(b64 'alice@example.com')"
+b64_ip="$(b64 '203.0.113.5')"
+b64_ip_short="$(b64 '192.0.2.1')"
+b64_password="$(b64 'SYNTHETIC-PASSWORD')"
+b64url_plain="$(b64url 'abcdef')"
+# A JWT whose header has whitespace, so it starts with "ewog", not "eyJ".
+jwt_ws="$(b64url '{
+ "alg":"none"}').$(b64url '{"sub":"x"}').sig"
+# An unsigned JWT with short segments: header "{ }", payload "{}", no signature.
+jwt_min="$(b64url '{ }').$(b64url '{}')."
+jq --arg long "$long" --arg jwt "$jwt" --arg bs "$bs" --arg b64ip "$b64_ip" --arg b64email "$b64_email" \
+  --arg jwtmin "$jwt_min" 'map(
     if .description == "LONG_DESCRIPTION_PLACEHOLDER" then .description = $long else . end
-    | if (.description | type) == "string" then .description |= (gsub("JWT_PLACEHOLDER"; $jwt) | gsub("BACKSLASH"; $bs)) else . end
-    | if (.user_id | type) == "string" then .user_id |= gsub("BACKSLASH"; $bs) else . end)' \
+    | if (.description | type) == "string" then
+        .description |= (gsub("JWT_PLACEHOLDER"; $jwt) | gsub("BACKSLASH"; $bs) | gsub("B64IP_PLACEHOLDER"; $b64ip))
+      else . end
+    | if (.client_name | type) == "string" then .client_name |= gsub("B64EMAIL_PLACEHOLDER"; $b64email) else . end
+    | if (.connection | type) == "string" then .connection |= gsub("JWTMIN_PLACEHOLDER"; $jwtmin) else . end
+    | if (.user_id | type) == "string" then
+        .user_id |= (gsub("BACKSLASH"; $bs) | gsub("FULLWIDTH_AT"; [65312] | implode))
+      else . end)' \
   "$fixture_src" >"$tmp/logs.json" || exit 2
 
 # ---------------------------------------------------------------------------
@@ -136,8 +157,22 @@ check "description: full IPv6, ::1 and MAC redacted; a time is kept" \
   '.L19.payload.custom_details.description == "Leaked password from [redacted-ip] and [redacted-ip] at 12:30:45 via MAC [redacted-ip]"'
 check "description: empty -> null" '.L03.payload.custom_details.description == null'
 check "description: capped at 500 characters" '(.L18.payload.custom_details.description | length) == 500 and (.L18.payload.custom_details.description | endswith("..."))'
-check "description: quoted credential values -> withheld (P1)" '.L25.payload.custom_details.description == "[withheld: could not be safely redacted]"'
-check "description: residual & and quotes after redaction -> withheld" '.L22.payload.custom_details.description == "[withheld: could not be safely redacted]"'
+check "description: quoted credential values -> withheld (P1)" '.L25.payload.custom_details.description == "[withheld]"'
+check "description: Authorization value redacted to end of line" \
+  '.L22.payload.custom_details.description == "[redacted-email] from IP:[redacted-ip] sent Authorization: [redacted]"'
+check "description: unquoted credential with spaces redacted to end of line (R3 P1)" \
+  '.L28.payload.custom_details.description == "Rejected password: [redacted]"'
+check "description: unquoted credential with comma redacted to end of line (R3 P1)" \
+  '.L29.payload.custom_details.description == "Login with password=[redacted]"'
+check "description: Base64 of an IP -> withheld (R3 P1)" '.L30.payload.custom_details.description == "[withheld]"'
+check "client_name: Base64 of an email -> withheld (R3 P1)" '.L30.payload.custom_details.client_name == "[withheld]"'
+check "connection: non-eyJ unsigned JWT -> withheld (R3 P1)" '.L30.payload.custom_details.connection == "[withheld]"'
+check "user_id: fullwidth @ (U+FF20) -> withheld (R3 P1)" '.L31.payload.custom_details.user_id == "[withheld]"'
+check "user_id object, numeric client_name, array connection -> all withheld (R3 P1)" \
+  '.L32.payload.custom_details | .user_id == "[withheld]" and .client_name == "[withheld]" and .connection == "[withheld]"'
+check "ordinary client_name kept" '.L10.payload.custom_details.client_name == "All Applications"'
+check "every forwarded custom_details string is printable ASCII" \
+  '[.[] | select(. != null) | .payload.custom_details[] | strings] | all(test("^[ -~]*$"))'
 check "description: escaped/encoded emails and IPs decoded then redacted (P1)" \
   '.L26.payload.custom_details.description == "[redacted-email] from [redacted-ip] and [redacted-email] and [redacted-email] via [redacted-ip]"'
 check "description: provider|id user IDs redacted (P2)" \
@@ -151,7 +186,8 @@ check "escaped email inside user_id decoded then redacted" '.L26.payload.custom_
 leaks=""
 for needle in '@' 'alice' 'bob' 'carol' 'dave' 'john' 'sample' '203.0.113' '198.51.100' '192.0.2' \
   '2001:db8' '2001:0db8' '::1' 'ffff' 'eyJ' 'abc123' 'c2lnbmF0dXJl' 'SYNTHETIC' '%40' '%3A' '%2E' \
-  'u0040' '109876543210' '5f7c8ec7c33c6c004bbafe99' 'google-oauth2'; do
+  'u0040' '109876543210' '5f7c8ec7c33c6c004bbafe99' 'google-oauth2' 'FIRST' 'SECOND' 'TAIL' \
+  "$b64_email" "$b64_ip" 'ewog' 'eyB9' 'nested'; do
   if jq -c '[.[] | select(. != null)]' "$tmp/results.json" | grep -F -q -- "$needle"; then
     leaks="$leaks $needle"
   fi
@@ -181,8 +217,19 @@ IP:2001:db8::1 blocked	IP:[redacted-ip] blocked
 from2001:db8::1 blocked	from[redacted-ip] blocked
 IP:2001:db8:85a3:0:0:8a2e:370:7334	IP:[redacted-ip]
 std::vector	st[redacted-ip]vector
-token=sekrit; next	token=[redacted]; next
+token=sekrit; next	token=[redacted]
 password: hunter2	password: [redacted]
+password: SYNTHETIC FIRST SECOND	password: [redacted]
+password: SYNTHETIC,TAIL	password: [redacted]
+password=SYNTHETIC FIRST;TAIL	password=[redacted]
+"password":"SYNTHETIC FIRST SECOND"	"password":"[redacted]"
+'password' = 'SYNTHETIC FIRST'	'password' = '[redacted]'
+secret: SYNTHETIC TAIL	secret: [redacted]
+client_secret=SYNTHETIC,TAIL	client_secret=[redacted]
+api_key: SYNTHETIC TAIL	api_key: [redacted]
+token=SYNTHETIC;TAIL	token=[redacted]
+Authorization: SYNTHETIC TAIL	Authorization: [redacted]
+password: "SYNTHETIC FIRST" kept	password: "[redacted]" kept
 Wrong email or password.	Wrong email or password.
 GET /cb?code=abc&state=x	GET /cb?code=[redacted]&state=x
 Basic dXNlcjpwYXNz	Basic [redacted-token]
@@ -218,23 +265,112 @@ for pair in \
   if [ "$got" = "$expected" ]; then ok "redact_text (escaped): $expected"; else not_ok "redact_text: escaped input gave '$got', expected '$expected'"; fi
 done
 
+# An unquoted credential is redacted to the end of its line only.
+nl_case="$(printf 'password: SYNTHETIC FIRST\nnext line kept')"
+# shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+got="$(jqf '$s | redact_text | @json' --arg s "$nl_case")"
+if [ "$got" = '"password: [redacted]\nnext line kept"' ]; then
+  ok "redact_text: unquoted credential redacted to end of line, next line kept (R3 P1)"
+else
+  not_ok "redact_text: multi-line credential gave $got"
+fi
+
+echo "== Base64 / JWT / per-field checks (values built at runtime)"
+# label|filter|input|expected
+for row in \
+  "Base64 email in description|safe_text|login $b64_email|[withheld]" \
+  "Base64 IP in description|safe_text|from $b64_ip|[withheld]" \
+  "short Base64 IP in description|safe_text|from $b64_ip_short|[withheld]" \
+  "Base64 password in description|safe_text|pw $b64_password|[withheld]" \
+  "unpadded base64url in description|safe_text|x $b64url_plain|[withheld]" \
+  "non-eyJ JWT (ewog...) in description|safe_text|jwt $jwt_ws|[withheld]" \
+  "unsigned short JWT (eyB9.e30.) in description|safe_text|jwt $jwt_min|[withheld]" \
+  "Base64 email as client_name|safe_name|$b64_email|[withheld]" \
+  "non-eyJ JWT as connection|safe_name|$jwt_ws|[withheld]" \
+  "unsigned short JWT as connection|safe_name|$jwt_min|[withheld]" \
+  "overlong client_name|safe_name|$(printf 'Lava %.0s' $(seq 1 40))|[withheld]" \
+  "ordinary client_name|safe_name|Lava Labs Web|Lava Labs Web" \
+  "ordinary description|safe_text|Wrong email or password.|Wrong email or password."; do
+  label="${row%%|*}"
+  rest="${row#*|}"
+  filter="${rest%%|*}"
+  rest="${rest#*|}"
+  input="${rest%|*}"
+  expected="${rest##*|}"
+  got="$(jqf "\$s | $filter" --arg s "$input")"
+  if [ "$got" = "$expected" ]; then ok "$label -> $expected (R3 P1)"; else not_ok "$label gave '$got', expected '$expected'"; fi
+done
+
 echo "== fail closed"
 # filter<TAB>expected
 while IFS='	' read -r filter expected; do
   got="$(jqf "$filter")"
   if [ "$got" = "$expected" ]; then ok "$filter"; else not_ok "$filter gave '$got', expected '$expected'"; fi
 done <<'CASES'
-"password: \"SYNTHETIC FIRST SECOND\"" | safe_text	[withheld: could not be safely redacted]
-"{\"client_secret\":\"SYNTHETIC,TAIL\"}" | safe_text	[withheld: could not be safely redacted]
-"x%2525252540example.com" | safe_text	[withheld: could not be safely redacted]
+"password: \"SYNTHETIC FIRST SECOND\"" | safe_text	[withheld]
+"{\"client_secret\":\"SYNTHETIC,TAIL\"}" | safe_text	[withheld]
+"x%2525252540example.com" | safe_text	[withheld]
 "auth0|x%2525252540example.com" | safe_user_id	[withheld]
 "Wrong email or password." | safe_text	Wrong email or password.
-"Café login" | safe_text	[withheld: could not be safely redacted]
+"Café login" | safe_text	[withheld]
+"Café" | safe_name	[withheld]
+12345 | safe_name	[withheld]
+{"a":1} | safe_text	[withheld]
 "   " | safe_text	null
 null | safe_text	null
+null | safe_name	null
 null | redact	null
 null | safe_user_id	null
+"auth0|5f7c8ec7c33c6c004bbafe82" | safe_user_id	auth0|5f7c8ec7c33c6c004bbafe82
+"samlp|corp|bob@example.org" | safe_user_id	samlp|corp|[redacted-email]
+("samlp|corp|sample" + ([65312] | implode) + "example.com") | safe_user_id	[withheld]
+"{\"a\":\"b\"}" | safe_user_id	[withheld]
+" [1,2]" | safe_user_id	[withheld]
+12345 | safe_user_id	[withheld]
+{"id":"auth0|x"} | safe_user_id	[withheld]
+("auth0|" + ("a" * 200)) | safe_user_id	[withheld]
+"auth0|abc def" | safe_user_id	[withheld]
+("x" * 5000) | raw_cap | length	2048
 CASES
+
+# ---------------------------------------------------------------------------
+echo "== timing: huge entries are capped before decoding (R3 P2)"
+# run_limited <seconds> <cmd...>: runs cmd in the background and kills it
+# after <seconds>. Returns the command's status (143 if it was killed).
+run_limited() {
+  local limit="$1" pid dog rc
+  shift
+  "$@" &
+  pid=$!
+  (sleep "$limit" && kill -TERM "$pid" 2>/dev/null) &
+  dog=$!
+  wait "$pid"
+  rc=$?
+  kill "$dog" 2>/dev/null
+  return "$rc"
+}
+huge_page() { # <file> <repeated string> <count>
+  jq -n -c --arg s "$2" --argjson n "$3" \
+    '[{log_id: "H01", type: "limit_wc", date: "2026-11-28T08:00:00.000Z", description: ($s * $n),
+       client_name: ($s * $n), connection: ($s * $n), user_id: ($s * $n)}]' >"$1"
+}
+huge_page "$tmp/pct64k.json" '%2540' 13108  # 64 KiB per field
+huge_page "$tmp/pct1m.json" '%2540' 209716  # 1 MiB per field
+huge_page "$tmp/plain1m.json" 'x' 1048576   # 1 MiB per field
+for c in pct64k pct1m plain1m; do
+  t0="$(jq -n now)"
+  # shellcheck disable=SC2016 # $source is a jq variable, not a shell one
+  run_limited 20 jq -r -L "$scripts_dir" --arg source x 'include "auth0-log-filter"; alert_lines($source)' \
+    "$tmp/$c.json" >"$tmp/$c.out" 2>/dev/null
+  rc=$?
+  secs="$(jq -n --argjson a "$t0" --argjson b "$(jq -n now)" '($b - $a) * 100 | round / 100')"
+  if [ "$rc" -eq 0 ] && jq -n -e --argjson s "$secs" '$s < 5' >/dev/null \
+    && cut -d' ' -f3- "$tmp/$c.out" | jq -e '.payload.custom_details | [.description, .client_name, .connection, .user_id] == ["[withheld]", "[withheld]", "[withheld]", "[withheld]"]' >/dev/null; then
+    ok "$c entry: filtered in ${secs}s (< 5s), every field withheld"
+  else
+    not_ok "$c entry: rc=$rc after ${secs}s (limit 20s, must be < 5s with every field withheld)"
+  fi
+done
 
 if jq -r -L "$scripts_dir" --arg source x 'include "auth0-log-filter"; alert_lines($source)' \
   <<<'{"not":"an array"}' >/dev/null 2>&1; then

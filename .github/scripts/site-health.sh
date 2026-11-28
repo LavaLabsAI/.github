@@ -175,16 +175,30 @@ build_event() {
 
 # Sends one event. Returns 0 on HTTP 202, 1 otherwise. Logs no secrets: only
 # the HTTP status and PagerDuty's fixed "status" word.
+#
+# Tried at most twice, 3 seconds apart, and only for a network error, 429 or
+# 5xx (worst case 10+3+10 s). curl's --retry is not used because it obeys
+# Retry-After, which could push the run past the job timeout.
 pd_send() {
   local key_var="$1" action="$2" site="$3" url="$4" summary="$5" reason="$6"
-  local http rc pd_status
-  : >"$resp_file"
-  http="$(build_event "$key_var" "$action" "$site" "$url" "$summary" "$reason" |
-    curl --silent --output "$resp_file" --write-out '%{http_code}' \
-      --max-time 10 --connect-timeout 5 --retry 1 --retry-delay 3 \
-      --header 'Content-Type: application/json' --user-agent "$USER_AGENT" \
-      --data-binary @- "$PD_ENQUEUE_URL" 2>/dev/null)"
-  rc=$?
+  local http rc pd_status attempt=1
+  while :; do
+    : >"$resp_file"
+    http="$(build_event "$key_var" "$action" "$site" "$url" "$summary" "$reason" |
+      curl --silent --output "$resp_file" --write-out '%{http_code}' \
+        --max-time 10 --connect-timeout 5 \
+        --header 'Content-Type: application/json' --user-agent "$USER_AGENT" \
+        --data-binary @- "$PD_ENQUEUE_URL" 2>/dev/null)"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ "$http" = "202" ]; then
+      break
+    fi
+    if [ "$attempt" -ge 2 ] || ! { [ "$rc" -ne 0 ] || [ "$http" = "000" ] || [ "$http" = "429" ] || [[ "$http" =~ ^5[0-9][0-9]$ ]]; }; then
+      break
+    fi
+    attempt=2
+    sleep 3
+  done
   pd_status="$(jq -r '.status // empty' "$resp_file" 2>/dev/null | tr -cd 'A-Za-z0-9 _-' | cut -c1-40)"
   if [ "$rc" -eq 0 ] && [ "$http" = "202" ]; then
     echo "PagerDuty $action for $site: accepted (HTTP 202${pd_status:+, $pd_status})."

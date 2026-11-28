@@ -37,7 +37,12 @@ check() {
 
 # The long-description case: 2,000 characters, then an email at the very end.
 long="$(printf 'x%.0s' $(seq 1 2000)) dave@example.com"
-jq --arg long "$long" 'map(if .description == "LONG_DESCRIPTION_PLACEHOLDER" then .description = $long else . end)' \
+# A JWT-shaped test value, assembled at runtime so no token-like literal sits
+# in the repo (secret scanners flag those).
+jwt="$(printf '%s.%s.%s' "eyJ""hbGciOiJIUzI1NiJ9" "eyJ""zdWIiOiJqb2huIn0" "c2lnbmF0""dXJl")"
+jq --arg long "$long" --arg jwt "$jwt" 'map(
+    if .description == "LONG_DESCRIPTION_PLACEHOLDER" then .description = $long else . end
+    | if (.description | type) == "string" then .description |= gsub("JWT_PLACEHOLDER"; $jwt) else . end)' \
   "$fixture_src" >"$tmp/logs.json" || exit 2
 
 # ---------------------------------------------------------------------------
@@ -46,10 +51,12 @@ if ! jq -r -L "$scripts_dir" --arg source example.auth0.com \
   'include "auth0-log-filter"; alert_lines($source)' "$tmp/logs.json" >"$tmp/lines.txt"; then
   not_ok "filter runs on the fixture page"
 fi
-jq -R -s 'split("\n") | map(select(length > 0) | index(" ") as $i
-  | {key: .[0:$i], value: (.[$i + 1:] | fromjson)}) | from_entries' "$tmp/lines.txt" >"$tmp/results.json"
+# Lines are "ok <log_id> <alert>" or "noid - <alert>"; key results by log_id
+# ("-" for the log without one).
+jq -R -s 'split("\n") | map(select(length > 0) | capture("^(?<kind>\\S+) (?<id>\\S+) (?<alert>.*)$")
+  | {key: .id, value: (.alert | fromjson)}) | from_entries' "$tmp/lines.txt" >"$tmp/results.json"
 
-if [ "$(cut -d' ' -f1 "$tmp/lines.txt" | tr '\n' ' ')" = "$(jq -r '.[].log_id' "$tmp/logs.json" | tr '\n' ' ')" ]; then
+if [ "$(cut -d' ' -f2 "$tmp/lines.txt" | tr '\n' ' ')" = "$(jq -r '.[] | .log_id // "-"' "$tmp/logs.json" | tr '\n' ' ')" ]; then
   ok "one output line per log, in input order"
 else
   not_ok "one output line per log, in input order"
@@ -63,17 +70,24 @@ check "signup_pwd_leak -> error breached-password" '.L05.payload.severity == "er
 check "reset_pwd_leak -> error breached-password" '.L06.payload.severity == "error" and .L06.payload.class == "breached-password"'
 check "fapi -> error management-api-failure" '.L07.payload.severity == "error" and .L07.payload.class == "management-api-failure"'
 check "sapi (a success) -> no alert, even with client All Applications" '.L08 == null'
+check "sapi with statusCode 500 (defensive rule) -> error management-api-failure" '.L20.payload.severity == "error" and .L20.payload.class == "management-api-failure"'
+check "sapi with statusCode 204 -> no alert" '.L21 == null'
+check "quoted email, IPv6 after a colon, bearer JWT and token param all redacted" \
+  '.L22.payload.summary == "Auth0 fapi: [redacted-email] from IP:[redacted-ip] sent Authorization: [redacted] [redacted-token] to /cb?access_token=[redacted]&x=1 (2026-11-28T08:00:22.000Z)"'
 check "gd_tenant_update -> error mfa-settings-change" '.L09.payload.severity == "error" and .L09.payload.class == "mfa-settings-change"'
 check "fp with client_name All Applications -> admin alert" '.L10.payload.class == "admin-dashboard-failure" and .L10.payload.severity == "error"'
 check "fs with a dashboard connection -> admin alert" '.L11.payload.class == "admin-dashboard-failure"'
 check "f with client_name Auth0 Dashboard -> admin alert" '.L12.payload.class == "admin-dashboard-failure"'
 check "fu with client_name manage.auth0.com -> admin alert" '.L13.payload.class == "admin-dashboard-failure"'
 check "fp on an ordinary app -> no alert" '.L14 == null'
+check "fp on \"Dev Dashboard\" (not the Auth0 Dashboard) -> no alert" '.L23 == null'
+check "log without log_id -> still alerts, noid dedup_key, lines say noid" \
+  '.["-"].dedup_key == "auth0-noid-2026-11-28T080024000Z-limit_wc" and .["-"].payload.custom_details.log_id == null'
 check "f on \"Dashboarding Co\" (not the word dashboard) -> no alert" '.L15 == null'
 check "s (successful login) -> no alert" '.L16 == null'
 check "mgmt_api_read -> no alert" '.L17 == null'
 check "every alert is a trigger with dedup_key auth0-<log_id>" \
-  'to_entries | map(select(.value != null)) | length > 0 and all(.value.event_action == "trigger" and .value.dedup_key == ("auth0-" + .key))'
+  'to_entries | map(select(.value != null and .key != "-")) | length > 0 and all(.value.event_action == "trigger" and .value.dedup_key == ("auth0-" + .key))'
 check "source is the Auth0 domain" '[.[] | select(. != null) | .payload.source] | unique == ["example.auth0.com"]'
 check "no routing_key in filter output" '[.. | objects | has("routing_key")] | any | not'
 
@@ -99,7 +113,7 @@ check "invalid date is left out of payload.timestamp" '.L19.payload | has("times
 
 # No fixture email, IP or local part may appear anywhere in any alert.
 leaks=""
-for needle in '@' 'alice' 'bob' 'carol' 'dave' '203.0.113' '198.51.100' '192.0.2' '2001:db8' '2001:0db8' '::1' 'ffff'; do
+for needle in '@' 'alice' 'bob' 'carol' 'dave' 'john' '203.0.113' '198.51.100' '192.0.2' '2001:db8' '2001:0db8' '::1' 'ffff' 'eyJ' 'abc123' 'c2lnbmF0dXJl'; do
   if jq -c '[.[] | select(. != null)]' "$tmp/results.json" | grep -F -q -- "$needle"; then
     leaks="$leaks $needle"
   fi
@@ -122,6 +136,18 @@ version 1.2.3	version 1.2.3
 Error::Something	Error::Something
 https://example.com/path	https://example.com/path
 no pii here	no pii here
+"john doe"@example.com said hi	[redacted-email] said hi
+see @example.com	see [redacted-email]
+IP:2001:db8::1 blocked	IP:[redacted-ip] blocked
+from2001:db8::1 blocked	from[redacted-ip] blocked
+IP:2001:db8:85a3:0:0:8a2e:370:7334	IP:[redacted-ip]
+john.doe%40example.com tried	[redacted-email] tried
+std::vector	st[redacted-ip]vector
+token=sekrit; next	token=[redacted]; next
+password: hunter2	password: [redacted]
+Wrong email or password.	Wrong email or password.
+GET /cb?code=abc&state=x	GET /cb?code=[redacted]&state=x
+Basic dXNlcjpwYXNz	Basic [redacted-token]
 CASES
 
 if jq -e -n -L "$scripts_dir" 'include "auth0-log-filter"; null | redact == null' >/dev/null; then

@@ -83,7 +83,7 @@
     "date": "2026-11-28T08:00:11.000Z",
     "type": "fs",
     "description": "Signup failed for carol@example.com",
-    "connection": "auth0-dashboard-admins"
+    "connection": "https://manage.auth0.com/"
   },
   {
     "log_id": "L12",
@@ -137,5 +137,37 @@
     "date": "not-a-date",
     "type": "pwd_leak",
     "description": "Leaked password from 2001:0db8:0000:0000:0000:ff00:0042:8329 and ::1 at 12:30:45 via MAC aa:bb:cc:dd:ee:ff"
+  },
+  {
+    "log_id": "L20",
+    "date": "2026-11-28T08:00:20.000Z",
+    "type": "sapi",
+    "description": "Update a client",
+    "details": { "response": { "statusCode": 500 } }
+  },
+  {
+    "log_id": "L21",
+    "date": "2026-11-28T08:00:21.000Z",
+    "type": "sapi",
+    "description": "Delete a connection",
+    "details": { "response": { "statusCode": 204 } }
+  },
+  {
+    "log_id": "L22",
+    "date": "2026-11-28T08:00:22.000Z",
+    "type": "fapi",
+    "description": "\"john doe\"@example.com from IP:2001:db8::1 sent Authorization: Bearer JWT_PLACEHOLDER to /cb?access_token=abc123&x=1"
+  },
+  {
+    "log_id": "L23",
+    "date": "2026-11-28T08:00:23.000Z",
+    "type": "fp",
+    "description": "Wrong email or password.",
+    "client_name": "Dev Dashboard"
+  },
+  {
+    "date": "2026-11-28T08:00:24.000Z",
+    "type": "limit_wc",
+    "description": "No log_id on this one"
   }
 ]

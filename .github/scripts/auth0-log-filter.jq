@@ -17,22 +17,40 @@
 # --- Redaction --------------------------------------------------------------
 # Over-redacting is acceptable; leaking an email or IP into PagerDuty is not.
 
-def redact_emails:
-  gsub("[^\\s@<>()\\[\\]\"',;|]+@[^\\s@<>()\"',;|]+"; "[redacted-email]");
+# Bearer/Basic credentials, JWTs, and credential-looking query parameters or
+# key=value pairs. Auth0 descriptions should not contain these, but nothing
+# forwarded to PagerDuty may carry one if they ever do.
+def redact_secrets:
+  gsub("(?i)(?<k>bearer|basic)\\s+[A-Za-z0-9._~+/=-]+"; "\(.k) [redacted-token]")
+  | gsub("eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*"; "[redacted-token]")
+  | gsub("(?i)(?<k>[?&;](access_token|id_token|refresh_token|token|code|client_secret|secret|password|pwd|api_key|apikey|key|sig|signature)=)[^&\\s\"']+"; "\(.k)[redacted]")
+  | gsub("(?i)(?<k>\\b(password|passwd|pwd|secret|client_secret|api_key|apikey|token|access_token|refresh_token|authorization)\\b[\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',;&]+"; "\(.k)[redacted]");
 
+def redact_emails:
+  # Quoted local parts ("john doe"@example.com) ...
+  gsub("\"[^\"]*\"@[^\\s@<>()\"',;|]+"; "[redacted-email]")
+  # ... URL-encoded @ (john.doe%40example.com) ...
+  | gsub("(?i)[^\\s@<>()\\[\\]\"',;|]*%40[^\\s@<>()\"',;|]+"; "[redacted-email]")
+  # ... then everything else around an @, including a bare @domain.
+  | gsub("[^\\s@<>()\\[\\]\"',;|]*@[^\\s@<>()\"',;|]+"; "[redacted-email]");
+
+# No lookbehind, so an address glued to a word or a colon (from2001:db8::1,
+# IP:2001:db8::1) is still caught. The price is that a hex word before "::"
+# (std::vector -> st[redacted-ip]vector) is over-redacted, which is fine.
 def redact_ipv6:
-  # Anything with "::" (compressed form, ::1, ::ffff:1.2.3.4) ...
-  gsub("(?<![0-9A-Za-z:.])(?:[0-9A-Fa-f]{0,4}:){1,7}:[0-9A-Fa-f:.]*"; "[redacted-ip]")
+  # Compressed forms: hex before "::" (2001:db8::1, fe80::) or after it
+  # (::1, ::ffff:1.2.3.4) ...
+  gsub("(?:[0-9A-Fa-f]{1,4}:){1,7}:[0-9A-Fa-f:.]*|::[0-9A-Fa-f]{1,4}[0-9A-Fa-f:.]*"; "[redacted-ip]")
   # ... and full forms with 4 to 8 groups. Times like 12:30:45 have only
   # 3 groups and are left alone.
-  | gsub("(?<![0-9A-Za-z:.])[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){3,7}(?:\\.[0-9]{1,3}){0,3}"; "[redacted-ip]");
+  | gsub("[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){3,7}(?:\\.[0-9]{1,3}){0,3}"; "[redacted-ip]");
 
 def redact_ipv4:
   gsub("(?<![0-9])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![0-9])"; "[redacted-ip]");
 
 def redact:
   if . == null then null
-  else tostring | redact_emails | redact_ipv6 | redact_ipv4
+  else tostring | redact_secrets | redact_emails | redact_ipv6 | redact_ipv4
   end;
 
 # --- Classification ---------------------------------------------------------
@@ -47,6 +65,7 @@ def type_label:
     "signup_pwd_leak": "Signup attempted with a leaked password",
     "reset_pwd_leak": "Password reset attempted with a leaked password",
     "fapi": "Failed Management API operation",
+    "sapi": "Management API operation with a failure status",
     "gd_tenant_update": "Multi-factor tenant settings updated",
     "f": "Failed login",
     "fp": "Failed login due to invalid password",
@@ -55,15 +74,27 @@ def type_label:
   }[(.type // "") | tostring] // ((.type // "unknown") | tostring);
 
 # True when client_name or connection names the Auth0 Dashboard. Auth0's docs
-# do not define a Dashboard value for these fields, so this matches the values
-# named in LAV-258: client_name "All Applications", or a client_name or
-# connection that mentions the Dashboard ("dashboard" as a word, or
-# manage.auth0.com).
+# do not define a Dashboard value for these fields, so this matches the
+# examples named in LAV-258, exactly (case-insensitive, trimmed):
+# "All Applications" or "Auth0 Dashboard", or any value containing
+# manage.auth0.com. It does not match the bare word "dashboard": apps such as
+# "Dev Dashboard" would otherwise page on every failed login.
 def is_dashboard:
-  ((.client_name // "") | tostring | ascii_downcase) as $client
-  | ((.connection // "") | tostring | ascii_downcase) as $connection
-  | $client == "all applications"
-    or ([$client, $connection] | any(test("\\bdashboard\\b|manage\\.auth0\\.com")));
+  [.client_name, .connection]
+  | map((. // "") | tostring | ascii_downcase | gsub("^\\s+|\\s+$"; ""))
+  | any(. == "all applications" or . == "auth0 dashboard" or test("manage\\.auth0\\.com"));
+
+# Auth0 documents sapi as "Successful API Operation", so a sapi log should
+# never be a failure, and failed operations are fapi. As a defensive extra,
+# a sapi log whose details.response.statusCode is 400 or more counts as a
+# failure. That field is not in Auth0's schema docs; when it is missing, the
+# log does not page.
+def sapi_failed:
+  (try .details.response.statusCode catch null) as $status
+  | ($status | if type == "number" then .
+               elif type == "string" then (tonumber? // null)
+               else null end) as $code
+  | $code != null and $code >= 400;
 
 # {category, severity} for logs that should page, otherwise null.
 def classify:
@@ -72,7 +103,7 @@ def classify:
       {category: "brute-force", severity: "critical"}
     elif $t | IN("pwd_leak", "signup_pwd_leak", "reset_pwd_leak") then
       {category: "breached-password", severity: "error"}
-    elif $t == "fapi" then
+    elif $t == "fapi" or ($t == "sapi" and sapi_failed) then
       {category: "management-api-failure", severity: "error"}
     elif $t == "gd_tenant_update" then
       {category: "mfa-settings-change", severity: "error"}
@@ -93,17 +124,27 @@ def summary_text:
   | "Auth0 \(($log.type // "unknown") | tostring): \($text) (\(($log.date // "unknown date") | tostring))"
   | if length > 1024 then .[0:1021] + "..." else . end;
 
+# A log_id usable as a checkpoint and in a URL, or null.
+def valid_log_id:
+  (.log_id // null)
+  | if type == "string" and test("^[A-Za-z0-9]{1,128}$") then . else null end;
+
 # The trigger event for one log, or null if the log should not page.
 # Only these fields leave the log: type, the redacted description, date,
 # log_id, and the redacted user_id, client_name and connection (in
 # custom_details). The raw log is never included.
+# Auth0's schema requires log_id; if one is ever missing or malformed, the
+# dedup_key falls back to the log's date and type so retries still dedupe.
 def to_alert($source):
   . as $log
   | classify as $class
+  | ($log | valid_log_id) as $id
   | if $class == null then null
     else {
       event_action: "trigger",
-      dedup_key: "auth0-\($log.log_id)",
+      dedup_key: (if $id != null then "auth0-\($id)"
+                  else "auth0-noid-" + ((($log.date // "") | tostring) + "-" + (($log.type // "") | tostring) | gsub("[^A-Za-z0-9_-]"; "") | .[0:200])
+                  end),
       payload: ({
         summary: ($log | summary_text),
         source: $source,
@@ -112,8 +153,8 @@ def to_alert($source):
         group: "auth0-log-watch",
         class: $class.category,
         custom_details: {
-          log_id: $log.log_id,
-          type: $log.type,
+          log_id: $id,
+          type: (($log.type // "") | tostring),
           type_description: ($log | type_label),
           category: $class.category,
           user_id: ($log.user_id | redact),
@@ -128,7 +169,13 @@ def to_alert($source):
     }
     end;
 
+# One line per log: "ok <log_id> <alert JSON|null>", or "noid - <alert
+# JSON|null>" when the log_id is missing or malformed (the caller sends the
+# alert but cannot checkpoint at that log). The first two words are never
+# empty, so `read kind id alert` cannot shift fields.
 def alert_lines($source):
   if type != "array" then error("expected a JSON array of Auth0 log events") else . end
   | .[]
-  | "\((.log_id // "") | tostring) \(to_alert($source) | tojson)";
+  | (if type == "object" then . else {} end)
+  | valid_log_id as $id
+  | (if $id != null then "ok \($id)" else "noid -" end) + " " + (to_alert($source) | tojson);

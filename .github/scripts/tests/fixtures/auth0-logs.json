@@ -1,0 +1,141 @@
+[
+  {
+    "log_id": "L01",
+    "date": "2026-11-28T08:00:01.123Z",
+    "type": "limit_wc",
+    "description": "Too many failed login attempts from 203.0.113.7 for alice@example.com",
+    "user_id": "auth0|5f7c8ec7c33c6c004bbafe82",
+    "user_name": "alice@example.com",
+    "ip": "203.0.113.7",
+    "client_name": "Lava Labs Web",
+    "connection": "Username-Password-Authentication",
+    "hostname": "tenant.us.auth0.com",
+    "user_agent": "Mozilla/5.0",
+    "details": { "request": { "ip": "203.0.113.7" } }
+  },
+  {
+    "log_id": "L02",
+    "date": "2026-11-28T08:00:02.000Z",
+    "type": "limit_mu",
+    "description": "IP 2001:db8:85a3::8a2e:370:7334 was blocked",
+    "ip": "2001:db8:85a3::8a2e:370:7334"
+  },
+  {
+    "log_id": "L03",
+    "date": "2026-11-28T08:00:03.000Z",
+    "type": "limit_sul",
+    "description": "",
+    "user_id": "auth0|limit-sul-user"
+  },
+  {
+    "log_id": "L04",
+    "date": "2026-11-28T08:00:04.000Z",
+    "type": "pwd_leak",
+    "description": "Someone behind the IP address 198.51.100.23 attempted to login with a leaked password",
+    "user_id": "samlp|corp|bob@example.org",
+    "user_name": "bob@example.org",
+    "ip": "198.51.100.23"
+  },
+  {
+    "log_id": "L05",
+    "date": "2026-11-28T08:00:05.000Z",
+    "type": "signup_pwd_leak",
+    "description": "Someone behind the IP address 198.51.100.24 attempted to signup with a leaked password"
+  },
+  {
+    "log_id": "L06",
+    "date": "2026-11-28T08:00:06.000Z",
+    "type": "reset_pwd_leak",
+    "description": "Someone behind the IP address 198.51.100.25 attempted to reset with a leaked password"
+  },
+  {
+    "log_id": "L07",
+    "date": "2026-11-28T08:00:07.000Z",
+    "type": "fapi",
+    "description": "Failed API operation from ::ffff:192.0.2.44",
+    "details": { "request": { "path": "/api/v2/clients" } }
+  },
+  {
+    "log_id": "L08",
+    "date": "2026-11-28T08:00:08.000Z",
+    "type": "sapi",
+    "description": "Update a client",
+    "client_name": "All Applications"
+  },
+  {
+    "log_id": "L09",
+    "date": "2026-11-28T08:00:09.000Z",
+    "type": "gd_tenant_update",
+    "description": "Multi-factor tenant settings updated",
+    "ip": "192.0.2.10"
+  },
+  {
+    "log_id": "L10",
+    "date": "2026-11-28T08:00:10.000Z",
+    "type": "fp",
+    "description": "Wrong email or password.",
+    "client_name": "All Applications",
+    "user_id": "auth0|admin-1",
+    "ip": "192.0.2.11"
+  },
+  {
+    "log_id": "L11",
+    "date": "2026-11-28T08:00:11.000Z",
+    "type": "fs",
+    "description": "Signup failed for carol@example.com",
+    "connection": "auth0-dashboard-admins"
+  },
+  {
+    "log_id": "L12",
+    "date": "2026-11-28T08:00:12.000Z",
+    "type": "f",
+    "description": "Login failed",
+    "client_name": "Auth0 Dashboard"
+  },
+  {
+    "log_id": "L13",
+    "date": "2026-11-28T08:00:13.000Z",
+    "type": "fu",
+    "description": "Wrong email or password.",
+    "client_name": "manage.auth0.com"
+  },
+  {
+    "log_id": "L14",
+    "date": "2026-11-28T08:00:14.000Z",
+    "type": "fp",
+    "description": "Wrong email or password.",
+    "client_name": "Lava Labs Web"
+  },
+  {
+    "log_id": "L15",
+    "date": "2026-11-28T08:00:15.000Z",
+    "type": "f",
+    "description": "Login failed",
+    "client_name": "Dashboarding Co"
+  },
+  {
+    "log_id": "L16",
+    "date": "2026-11-28T08:00:16.000Z",
+    "type": "s",
+    "description": "Successful login",
+    "client_name": "All Applications"
+  },
+  {
+    "log_id": "L17",
+    "date": "2026-11-28T08:00:17.000Z",
+    "type": "mgmt_api_read",
+    "description": "Get client secret"
+  },
+  {
+    "log_id": "L18",
+    "date": "2026-11-28T08:00:18.000Z",
+    "type": "limit_wc",
+    "description": "LONG_DESCRIPTION_PLACEHOLDER"
+  },
+  {
+    "log_id": "L19",
+    "date": "not-a-date",
+    "type": "pwd_leak",
+    "description": "Leaked password from 2001:0db8:0000:0000:0000:ff00:0042:8329 and ::1 at 12:30:45 via MAC aa:bb:cc:dd:ee:ff"
+  }
+]

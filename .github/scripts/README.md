@@ -45,14 +45,26 @@ any decoding or regex work, so one huge log entry cannot stall a run. Then:
 2. **Normalize line separators** (CR, LF, CRLF, tab, VT, FF, U+0085,
    U+2028, U+2029) to single spaces, **before** any redaction.
 3. **Redact:**
-   - **secrets, to the END OF THE FIELD.** The keywords are password,
-     passwd, pwd, token, access_token, refresh_token, id_token, secret,
-     client_secret, api_key, apikey, authorization, bearer, basic, cookie,
-     set-cookie, session, client_name, connection, otp and code. They match
-     case-insensitively, as whole words. Once one appears followed by `:`,
-     `=` or whitespace, everything after it is redacted
-     (`password: A` + newline + `B` → `password: [redacted]`). There is no
-     attempt to find where a value ends. Bare JWTs are redacted too.
+   - **query parameters** (after decoding): when a parameter *name* is a
+     secret key (see below), its value is redacted to the next `&` or the
+     end of the field. Spaces do not end it:
+     `?key=X%20TAIL` → `?key=[redacted]`.
+   - **secret keys, to the END OF THE FIELD.** The whole field is
+     normalized:
+     - lowercase
+     - look-alikes mapped: `@`/`4`→a, `0`→o, `1`/`!`→i, `$`/`5`→s, `3`→e
+     - every non-alphanumeric character dropped
+
+     The filter then finds the **first** occurrence of any of these
+     fragments: `pass`, `pwd`, `secret`, `token`, `key`, `auth`, `cred`,
+     `sig`, `session`, `cookie`, `otp`, `code`, `bearer`, `basic`,
+     `clientname`, `connection`. It keeps the word that fragment sits in,
+     then redacts everything after it to the end of the field, keeping only
+     a `:`/`=` separator. So `api-key:`, `user_password:`, `pass word:`,
+     `p a s s w o r d =`, `P@ssw0rd:`, `t0ken:`, `client name:` and
+     `clientName:` are all caught. This runs before email redaction, so an
+     email-shaped key such as `P@ss.word:` still has its value redacted.
+     Bare JWTs (`eyJ…`) are redacted too.
    - Auth0 user IDs (`provider|id`) in free text
    - emails
    - IPv6 and IPv4
@@ -76,6 +88,21 @@ These rules over-withhold on purpose. For example:
   `Username-Password-Authentication` are withheld
 - `Wrong code entered` becomes `Wrong code [redacted]`
 - `Leaked password from …` becomes `Leaked password [redacted]`
+- any ordinary word containing a fragment starts redaction of everything
+  after it. The tests list these: keyboard, author, authority,
+  authenticated, monkey, turkey, codec, designation, signal, significant,
+  passenger, compass, password-less, signup, Auth0, oauth, incredible,
+  footprint, tokenize, obsession, disconnection, basically, decode, unicode
+  and hotpot. Text after an Auth0 user ID such as `auth0|…` or
+  `google-oauth2|…` is redacted too.
+
+The fragment list is not narrowed to word boundaries: that would hide these
+surprises, but it would let `apikey:` or `userpassword:` through.
+
+All "must match the whole string" checks use `\A…\z`, not `^…$` (which
+also matches before a trailing newline). Control characters, including a
+trailing LF or CR, a tab or NUL, are never accepted in `user_id`, `log_id`
+or the date.
 
 Non-string values (numbers, objects, arrays) are always withheld. The raw
 log is never forwarded.

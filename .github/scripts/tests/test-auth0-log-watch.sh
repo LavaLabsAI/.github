@@ -310,6 +310,23 @@ expect "K01 was alerted before the hang" jq -e '.dedup_key == "auth0-K01"' "$cas
 expect "the checkpoint file already holds K02 (past alerted K01, before unsent K03)" checkpoint_is K02
 expect "checkpoint_changed=true was already written" changed_flag
 
+echo "== time budget clock never fires early (R5 P3)"
+# SECONDS counts whole wall-clock seconds. Start the clock 0.85 s into a
+# second; 0.3 s later the next tick has arrived, but only ~0.3 s has passed,
+# so a 1 s budget must not be expired yet.
+# shellcheck source-path=SCRIPTDIR source=../lib/clock.sh
+. "$tests_dir/../lib/clock.sh"
+not() { ! "$@"; }
+s0="$(date +%s)"
+while [ "$(date +%s)" = "$s0" ]; do :; done
+sleep 0.85
+clock_start
+sleep 0.3
+expect "budget 1 not expired ~0.3 s after start, across a second boundary" not budget_expired 1
+sleep 2.2
+expect "budget 1 expired ~2.5 s after start" budget_expired 1
+expect "budget 0 is expired at once" budget_expired 0
+
 new_case actionsmask
 run_watch GITHUB_ACTIONS=true
 expect "in Actions, the token is masked with ::add-mask::" out_has "^::add-mask::$TOKEN\$"

@@ -44,6 +44,8 @@ readonly USER_AGENT="LavaLabs-auth0-log-watch/1.0 (+https://github.com/LavaLabsA
 readonly TAKE=100
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source-path=SCRIPTDIR source=lib/clock.sh
+. "$script_dir/lib/clock.sh" || exit 1
 state_dir="${AUTH0_LOGWATCH_STATE_DIR:-.auth0-logwatch}"
 checkpoint_file="$state_dir/checkpoint"
 time_budget="${AUTH0_LOGWATCH_TIME_BUDGET:-150}"
@@ -117,7 +119,9 @@ page_file="$work_dir/page.json"
 lines_file="$work_dir/lines.txt"
 pd_resp="$work_dir/pd.json"
 
-deadline=$((SECONDS + time_budget))
+# The time budget starts here; budget_expired (lib/clock.sh) never fires
+# before time_budget real seconds have passed.
+clock_start
 
 # Every HTTP call below is tried at most twice, 3 seconds apart, and only for
 # a network error, 429 or 5xx. curl's own --retry is not used because it obeys
@@ -326,7 +330,7 @@ failed=0
 stop_reason=""
 
 while :; do
-  if [ "$SECONDS" -ge "$deadline" ]; then
+  if budget_expired "$time_budget"; then
     stop_reason="time budget reached"
     break
   fi
@@ -378,7 +382,7 @@ while :; do
       break 2
     fi
     if [ "$alert" != "null" ]; then
-      if [ "$SECONDS" -ge "$deadline" ]; then
+      if budget_expired "$time_budget"; then
         stop_reason="time budget reached"
         break 2
       fi

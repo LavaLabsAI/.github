@@ -181,8 +181,8 @@ check "every forwarded custom_details string is printable ASCII" \
   '[.[] | select(. != null) | .payload.custom_details[] | strings] | all(test("^[ -~]*$"))'
 check "description: escaped/encoded emails and IPs decoded then redacted (P1)" \
   '.L26.payload.custom_details.description == "[redacted-email] from [redacted-ip] and [redacted-email] and [redacted-email] via [redacted-ip]"'
-check "description: provider|id user IDs redacted (P2)" \
-  '.L27.payload.custom_details.description == "Blocked [redacted-user-id] and [redacted-user-id] from [redacted-ip]"'
+check "description: provider|id user IDs redacted; text after oauth2 (contains auth) redacted (P2, R5)" \
+  '.L27.payload.custom_details.description == "Blocked [redacted-user-id] [redacted]"'
 check "user_id kept in custom_details" '.L01.payload.custom_details.user_id == "auth0|5f7c8ec7c33c6c004bbafe82"'
 check "enterprise user_id with an email -> samlp|[withheld] (R4)" '.L04.payload.custom_details.user_id == "samlp|[withheld]"'
 check "enterprise user_id with an escaped email -> samlp|[withheld] (R4)" '.L26.payload.custom_details.user_id == "samlp|[withheld]"'
@@ -261,8 +261,8 @@ user&#x40;example.com tried	[redacted-email] tried
 user&commat;example.com tried	[redacted-email] tried
 from 2001%3Adb8%3A%3A1 now	from [redacted-ip] now
 from 192%2E0%2E2%2E1 now	from [redacted-ip] now
-user auth0|5f7c8ec7c33c6c004bbafe82 blocked	user [redacted-user-id] blocked
-google-oauth2|109876543210 failed	[redacted-user-id] failed
+user auth0|5f7c8ec7c33c6c004bbafe82 blocked	user [redacted-user-id] [redacted]
+google-oauth2|109876543210 failed	[redacted-user-id] [redacted]
 samlp|corp|bob@example.org failed	[redacted-user-id] failed
 CASES
 
@@ -272,7 +272,7 @@ for pair in \
   "user${bs}x40example.com tried|[redacted-email] tried" \
   "ip 192${bs}u002e0${bs}u002e2${bs}u002e1 x|ip [redacted-ip] x" \
   "2001${bs}u003adb8${bs}u003a${bs}u003a1|[redacted-ip]" \
-  "auth0${bs}u007c5f7c8ec7c33c6c004bbafe82 x|[redacted-user-id] x"; do
+  "auth0${bs}u007c5f7c8ec7c33c6c004bbafe82 x|[redacted-user-id] [redacted]"; do
   input="${pair%%|*}"
   expected="${pair#*|}"
   # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
@@ -327,6 +327,99 @@ if [ "$got" = '"Login failed again now end"' ]; then
 else
   not_ok "separator normalization gave $got"
 fi
+
+echo "== secret keys: separators, spacing and look-alikes cannot hide a key (R5 P1)"
+# input<TAB>expected (redact_text). Every value here is synthetic.
+while IFS='	' read -r input expected; do
+  # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+  got="$(jqf '$s | redact_text' --arg s "$input")"
+  if [ "$got" = "$expected" ]; then ok "key: $input"; else not_ok "key: '$input' gave '$got', expected '$expected'"; fi
+done <<'CASES'
+api-key: SYNTHETIC TAIL	api-key: [redacted]
+api_key: SYNTHETIC TAIL	api_key: [redacted]
+api.key: SYNTHETIC TAIL	api.key: [redacted]
+api key: SYNTHETIC TAIL	api key: [redacted]
+user_password: SYNTHETIC TAIL	user_password: [redacted]
+pass_word: SYNTHETIC TAIL	pass_word: [redacted]
+pass-word: SYNTHETIC TAIL	pass-word: [redacted]
+pass.word: SYNTHETIC TAIL	pass.word: [redacted]
+pass word: SYNTHETIC TAIL	pass [redacted]
+p a s s w o r d = SYNTHETIC TAIL	p a s s [redacted]
+P@ssword: SYNTHETIC TAIL	P@ssword: [redacted]
+P@ssw0rd: SYNTHETIC TAIL	P@ssw0rd: [redacted]
+p4ss: SYNTHETIC TAIL	p4ss: [redacted]
+$ecret: SYNTHETIC TAIL	$ecret: [redacted]
+s3cret: SYNTHETIC TAIL	s3cret: [redacted]
+5ecret: SYNTHETIC TAIL	5ecret: [redacted]
+t0ken: SYNTHETIC TAIL	t0ken: [redacted]
+0tp: SYNTHETIC TAIL	0tp: [redacted]
+c0de: SYNTHETIC TAIL	c0de: [redacted]
+s!g: SYNTHETIC TAIL	s!g: [redacted]
+client-name: SYNTHETIC TAIL	client-name: [redacted]
+client_name: SYNTHETIC TAIL	client_name: [redacted]
+client name: SYNTHETIC TAIL	client name: [redacted]
+clientName: SYNTHETIC TAIL	clientName: [redacted]
+client.name=SYNTHETIC TAIL	client.name=[redacted]
+connection-id: SYNTHETIC TAIL	connection-id: [redacted]
+conn-ection: SYNTHETIC TAIL	conn-ection: [redacted]
+Conn ection: SYNTHETIC TAIL	Conn ection: [redacted]
+CONNECTION=SYNTHETIC TAIL	CONNECTION=[redacted]
+Login user_password: SYNTHETIC	Login user_password: [redacted]
+CASES
+
+# Key detection runs before email redaction: an email-shaped key keeps its
+# value redacted even though the key itself then looks like an email.
+for key in 'P@ss.word' 's3cret@corp.example' 't0ken@x.y'; do
+  # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+  got="$(jqf '$s | redact_text' --arg s "$key: SYNTHETIC TAIL")"
+  case "$got" in
+    *SYNTHETIC* | *TAIL*) not_ok "email-shaped key '$key' leaked its value: '$got'" ;;
+    *'[redacted]') ok "email-shaped key '$key': value redacted ($got) (R5 P1b)" ;;
+    *) not_ok "email-shaped key '$key' gave '$got'" ;;
+  esac
+done
+
+echo "== query parameters: value redacted to the next & or end of field, after decoding (R5 P2)"
+# shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+got="$(jqf '$s | redact_text' --arg s 'GET /x?key=SYNTHETIC%20TAIL')"
+if [ "$got" = 'GET /x?key=[redacted]' ]; then ok "repro: ?key=X%20TAIL -> ?key=[redacted]"; else not_ok "repro: ?key=X%20TAIL gave '$got'"; fi
+# A ;-separated secret parameter is not split out by the query rule, but the
+# key scan still redacts it end to end.
+# shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+got="$(jqf '$s | redact_text' --arg s 'GET /x?a=1;P@ssword=SYNTHETIC%20TAIL&b=2')"
+if [ "$got" = 'GET /x?a=1;P@ssword=[redacted]' ]; then ok "end to end: ;P@ssword=X%20TAIL -> redacted"; else not_ok "end to end ;P@ssword gave '$got'"; fi
+# input<TAB>expected (redact_query_params on already-decoded text)
+while IFS='	' read -r input expected; do
+  # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+  got="$(jqf '$s | redact_query_params' --arg s "$input")"
+  if [ "$got" = "$expected" ]; then ok "query: $input"; else not_ok "query: '$input' gave '$got', expected '$expected'"; fi
+done <<'CASES'
+GET /x?key=SYNTHETIC TAIL	GET /x?key=[redacted]
+GET /x?sig=SYNTHETIC TAIL&state=ok	GET /x?sig=[redacted]&state=ok
+GET /x?signature=SYNTHETIC TAIL&a=b	GET /x?signature=[redacted]&a=b
+GET /x?api-key=SYNTHETIC TAIL&a=b	GET /x?api-key=[redacted]&a=b
+GET /x?state=ok&t0ken=SYNTHETIC TAIL	GET /x?state=ok&t0ken=[redacted]
+GET /x?a=1&P@ssword=SYNTHETIC TAIL&b=2	GET /x?a=1&P@ssword=[redacted]&b=2
+GET /x?state=ok&lang=en	GET /x?state=ok&lang=en
+CASES
+
+echo "== over-redaction, documented: ordinary words that now start redaction (R5)"
+# These contain a secret fragment (key, auth, code, sig, pass, otp, cred,
+# token, session, connection, basic) and are redacted on purpose; the keyword
+# list is not weakened to hide them.
+for w in keyboard author authority authenticated monkey turkey codec designation signal significant \
+  passenger compass password-less signup Auth0 oauth incredible footprint tokenize obsession \
+  disconnection basically decode unicode hotpot; do
+  # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+  got="$(jqf '$s | redact_text' --arg s "$w then more")"
+  if [ "$got" = "$w [redacted]" ]; then ok "over-redaction (documented): '$w then more' -> '$w [redacted]'"; else not_ok "over-redaction list: '$w' gave '$got'"; fi
+done
+for kept in 'Wrong email or password.' 'Login with a leaked password' 'Multi-factor tenant settings updated' \
+  'All Applications' 'Lava Labs Web' 'Too many failed login attempts'; do
+  # shellcheck disable=SC2016 # $s is a jq variable, not a shell one
+  got="$(jqf '$s | redact_text' --arg s "$kept")"
+  if [ "$got" = "$kept" ]; then ok "kept unchanged: '$kept'"; else not_ok "'$kept' gave '$got'"; fi
+done
 
 echo "== user_id strict allowlist (R4 a)"
 hex24="5f7c8ec7c33c6c004bbafe82"
@@ -425,6 +518,16 @@ null | safe_user_id	null
 ("auth0|" + ("a" * 200)) | safe_user_id	auth0|[withheld]
 "auth0|abc def" | safe_user_id	auth0|[withheld]
 ("x" * 5000) | raw_cap | length	2048
+("auth0|5f7c8ec7c33c6c004bbafe82" + "\n") | safe_user_id	auth0|[withheld]
+("auth0|5f7c8ec7c33c6c004bbafe82" + "\r") | safe_user_id	auth0|[withheld]
+("auth0|5f7c8ec7c33c6c004bbafe82" + "\r\n") | safe_user_id	auth0|[withheld]
+("auth0|5f7c8ec7c33c6c004bbafe82" + "\t") | safe_user_id	auth0|[withheld]
+("auth0|5f7c8ec7c33c6c004bbafe82" + ([0] | implode)) | safe_user_id	auth0|[withheld]
+("auth0|5f7c8ec7c33c6c" + ([0] | implode) + "004bbafe82") | safe_user_id	auth0|[withheld]
+("google-oauth2|1234567" + "\n") | safe_user_id	google-oauth2|[withheld]
+{"log_id": "L01\n"} | valid_log_id	null
+"2026-11-28T08:00:01.000Z\n" | iso_date	false
+"2026-11-28T08:00:01.000Z" | iso_date	true
 CASES
 
 # ---------------------------------------------------------------------------

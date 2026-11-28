@@ -50,28 +50,75 @@ def normalize_separators:
   ([133, 8232, 8233] | implode) as $unicode
   | gsub("[\\r\\n\\t\\f\\x0b" + $unicode + "]+"; " ");
 
-# Words that mark the start of a secret (case-insensitive, whole word).
-def secret_keywords:
-  "password|passwd|pwd|token|access_token|refresh_token|id_token|secret|client_secret|api_key|apikey|authorization|bearer|basic|set-cookie|cookie|session|client_name|connection|otp|code";
+# --- Secret keys in free text --------------------------------------------------
+# Text is a secret key when its NORMALIZED form contains one of these
+# fragments. Normalizing lowercases, maps look-alikes (@ and 4 -> a, 0 -> o,
+# 1 and ! -> i, $ and 5 -> s, 3 -> e) and drops every character that is not a
+# letter or digit, so separators, spacing and leetspeak cannot hide a key:
+# api-key, user_password, pass word, p a s s w o r d, P@ssw0rd, t0ken,
+# client name and clientName all match.
+def secret_fragments:
+  ["pass", "pwd", "secret", "token", "key", "auth", "cred", "sig", "session",
+   "cookie", "otp", "code", "bearer", "basic", "clientname", "connection"];
 
-# Secrets in free text. Once a secret keyword appears followed by `:`, `=` or
-# whitespace, EVERYTHING from there to the end of the field is redacted:
-# `password: A B` + newline + `C` -> `password: [redacted]`. The filter does
-# not try to find where a value ends (quotes, commas and line breaks are all
-# attacker-controlled). Bare JWTs and key/sig query parameters are redacted
-# too. Over-redaction (for example "Wrong code entered" -> "Wrong code
-# [redacted]") is accepted.
+def leet_map: {"@": "a", "4": "a", "0": "o", "1": "i", "!": "i", "$": "s", "5": "s", "3": "e"};
+
+# {n: normalized text, idx: index in the original text of each kept character}.
+def normalize_with_index:
+  leet_map as $leet
+  | [explode | to_entries[]
+     | ([.value] | implode | ascii_downcase) as $c
+     | ($leet[$c] // $c) as $m
+     | select($m | test("\\A[a-z0-9]\\z"))
+     | {c: $m, i: .key}]
+  | {n: (map(.c) | join("")), idx: map(.i)};
+
+def is_secret_name:
+  normalize_with_index.n as $n | [secret_fragments[] as $f | $n | contains($f)] | any;
+
+# Query parameters, measured after decoding: when a parameter NAME is a secret
+# key, its value is redacted up to the next & or the end of the field,
+# whichever comes first. Spaces do not end it: ?key=X%20TAIL -> ?key=[redacted].
+def redact_query_params:
+  gsub("(?<p>[?&;])(?<n>[^=&?#;\\s]{1,64})=(?<v>[^&]*)";
+       if (.n | is_secret_name) then "\(.p)\(.n)=[redacted]" else "\(.p)\(.n)=\(.v // "")" end);
+
+# Finds the FIRST secret fragment anywhere in the normalized field, extends it
+# to the end of the word it sits in (up to whitespace, : or =), and redacts
+# everything after that word to the end of the field, keeping only the
+# separator: `P@ssw0rd: A B` -> `P@ssw0rd: [redacted]`. Line separators were
+# normalized to spaces first, so this crosses what were line breaks. If
+# nothing follows the key word, there is nothing to redact.
+def redact_secret_keys:
+  . as $t
+  | normalize_with_index as $x
+  | [secret_fragments[] as $f | ($x.n | index($f)) as $p | select($p != null)
+     | {p: $p, e: ($p + ($f | length) - 1)}]
+  | if length == 0 then $t
+    else (min_by(.p) | $x.idx[.e] + 1) as $e
+    | ($e + ($t[$e:] | [match("\\A[^\\s:=]*")][0].length)) as $k
+    | $t[$k:] as $rest
+    | if ($rest | test("\\A\\s*\\z")) then $t
+      else $t[0:$k] + ($rest | [match("\\A[\"']?\\s*[:=]?\\s*")][0].string) + "[redacted]"
+      end
+    end;
+
+# Secret keys run BEFORE email redaction, so an email-shaped key such as
+# P@ss.word cannot be turned into [redacted-email] and lose its value's
+# redaction. Bare JWTs (eyJ...) are redacted last.
 def redact_secrets:
-  secret_keywords as $keys
-  | gsub("eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*"; "[redacted-token]")
-  | gsub("(?i)(?<k>[?&;](key|sig|signature)=)[^&\\s\"']+"; "\(.k)[redacted]")
-  | sub("(?i)(?<k>\\b(?:" + $keys + ")\\b[\"']?(?:\\s*[:=]\\s*|\\s+))[\\s\\S]*$"; "\(.k)[redacted]");
+  redact_query_params
+  | redact_secret_keys
+  | gsub("eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*"; "[redacted-token]");
 
+# Emails need a dot in the domain and never contain : or =, so a key such as
+# P@ssword: is not mistaken for one. Anything with @ that is left fails the
+# output character checks and is withheld.
 def redact_emails:
   # Quoted local parts, including escaped quotes ("sample\"local"@example.com) ...
-  gsub("\"(?:[^\"\\\\]|\\\\.)*\"@[^\\s@<>()\"',;|]+"; "[redacted-email]")
+  gsub("\"(?:[^\"\\\\]|\\\\.)*\"@[^\\s@<>()\"',;|:=]+"; "[redacted-email]")
   # ... then everything else around an @, including a bare @domain.
-  | gsub("[^\\s@<>()\\[\\]\"',;|]*@[^\\s@<>()\"',;|]+"; "[redacted-email]");
+  | gsub("[^\\s@<>()\\[\\]\"',;|:=]*@[^\\s@<>()\"',;|:=]*\\.[^\\s@<>()\"',;|:=]+"; "[redacted-email]");
 
 # Auth0 user IDs in free text: <provider>|<id>, e.g. auth0|5f7c...,
 # google-oauth2|1234, samlp|corp|user@example.com.
@@ -155,7 +202,7 @@ def safe_text:
   elif type != "string" then "[withheld]"
   else (raw_cap | redact_text | squash) as $t
   | if $t == "" then null
-    elif ($t | test("^[A-Za-z0-9 .,:;!?'()\\[\\]/_+=#*-]*$") | not) or ($t | looks_encoded) then "[withheld]"
+    elif ($t | test("\\A[A-Za-z0-9 .,:;!?'()\\[\\]/_+=#*-]*\\z") | not) or ($t | looks_encoded) then "[withheld]"
     elif ($t | length) > 500 then $t[0:497] + "..."
     else $t
     end
@@ -169,7 +216,7 @@ def safe_name:
   else (raw_cap | redact_text | squash) as $t
   | if $t == "" then null
     elif ($t | length) > 128
-      or ($t | test("^[A-Za-z0-9 ._:/()'\\[\\]-]*$") | not)
+      or ($t | test("\\A[A-Za-z0-9 ._:/()'\\[\\]-]*\\z") | not)
       or ($t | looks_encoded) then "[withheld]"
     else $t
     end
@@ -198,9 +245,10 @@ def safe_user_id:
   | $parts[0] as $provider
   | if ($parts | length) == 2
         and ($raw | length) <= 128
-        and ($raw | test("^[ -~]+$"))
-        and ((($provider | IN(hex_id_providers[])) and ($parts[1] | test("^[0-9a-f]{24}$")))
-          or (($provider | IN(numeric_id_providers[])) and ($parts[1] | test("^[0-9]{1,32}$"))))
+        and ($raw | test("[\\x00-\\x1f\\x7f]") | not)
+        and ($raw | test("\\A[ -~]+\\z"))
+        and ((($provider | IN(hex_id_providers[])) and ($parts[1] | test("\\A[0-9a-f]{24}\\z")))
+          or (($provider | IN(numeric_id_providers[])) and ($parts[1] | test("\\A[0-9]{1,32}\\z"))))
       then $raw
     elif $provider | IN(hex_id_providers[], numeric_id_providers[], enterprise_strategies[]) then "\($provider)|[withheld]"
     else "[withheld]"
@@ -271,7 +319,7 @@ def classify:
 
 def iso_date:
   type == "string"
-  and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$");
+  and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})\\z");
 
 # "Auth0 <type>: <fixed label> (<date>)". Built only from fixed vocabulary:
 # the type (stripped to [A-Za-z0-9_]), the label from type_label, and the date
@@ -287,7 +335,7 @@ def summary_text:
 # A log_id usable as a checkpoint and in a URL, or null.
 def valid_log_id:
   (.log_id // null)
-  | if type == "string" and test("^[A-Za-z0-9]{1,128}$") then . else null end;
+  | if type == "string" and test("\\A[A-Za-z0-9]{1,128}\\z") then . else null end;
 
 # The trigger event for one log, or null if the log should not page.
 # Only these fields leave the log: type, date and log_id; and, in

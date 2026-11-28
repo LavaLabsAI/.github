@@ -42,6 +42,9 @@ umask 077
 readonly PD_ENQUEUE_URL="https://events.pagerduty.com/v2/enqueue"
 readonly USER_AGENT="LavaLabs-auth0-log-watch/1.0 (+https://github.com/LavaLabsAI/.github)"
 readonly TAKE=100
+# Auth0 log ids are long decimal strings (the docs show 56 digits). The same
+# shape is enforced by auth0-log-filter.jq for the alert's log_id field.
+readonly LOG_ID_RE='^[0-9]{20,64}$'
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source-path=SCRIPTDIR source=lib/clock.sh
@@ -235,7 +238,7 @@ if [ "$reset" = "1" ] || [ "$reset" = "true" ]; then
   echo "AUTH0_LOGWATCH_RESET is set, so the saved checkpoint is ignored."
 elif [ -s "$checkpoint_file" ]; then
   checkpoint="$(head -c 256 "$checkpoint_file" | tr -d '[:space:]')"
-  if ! [[ "$checkpoint" =~ ^[A-Za-z0-9]{1,128}$ ]]; then
+  if ! [[ "$checkpoint" =~ $LOG_ID_RE ]]; then
     echo "::warning::The saved checkpoint is malformed, so it is ignored."
     checkpoint=""
   fi
@@ -255,7 +258,7 @@ if [ -z "$checkpoint" ]; then
     summary "Auth0 log watch: no logs yet; no checkpoint saved."
     exit 0
   fi
-  if ! [[ "$newest" =~ ^[A-Za-z0-9]{1,128}$ ]] || ! save_checkpoint "$newest"; then
+  if ! [[ "$newest" =~ $LOG_ID_RE ]] || ! save_checkpoint "$newest"; then
     echo "::error::Could not save the starting checkpoint."
     exit 1
   fi
@@ -376,7 +379,7 @@ while :; do
   while IFS=' ' read -r kind log_id alert <&3; do
     if [ "$kind" = "noid" ]; then
       noid=$((noid + 1))
-    elif [ "$kind" != "ok" ] || ! [[ "$log_id" =~ ^[A-Za-z0-9]{1,128}$ ]]; then
+    elif [ "$kind" != "ok" ] || ! [[ "$log_id" =~ $LOG_ID_RE ]]; then
       echo "::error::Could not parse the classified Auth0 logs."
       failed=1
       break 2

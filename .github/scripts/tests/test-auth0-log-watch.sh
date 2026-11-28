@@ -4,9 +4,11 @@
 # The shared stub "curl" (tests/curl-stub.sh), first on PATH, answers every
 # request from local files. Nothing reaches the network: the stub never calls
 # the real curl, and the test stops if "curl" does not resolve to the stub.
-# Scripts run under "$BASH", the same bash that runs this test. Checks paging, the checkpoint (first
-# run, advance, hold on alert failure, resume), the scope rule, error handling,
-# the time budget, and that no secret ever appears in curl's argv or the log.
+# Scripts run under "$BASH", the same bash that runs this test. Checks paging,
+# the checkpoint (first run, advance, hold on alert failure, resume), the
+# scope rule, error handling, the time budget, the alert schema as sent to
+# PagerDuty, that planted hostile values never reach PagerDuty or the log, and
+# that no secret ever appears in curl's argv or the log.
 #
 # Run: bash .github/scripts/tests/test-auth0-log-watch.sh   (bash 3.2+, jq)
 
@@ -59,30 +61,35 @@ readonly ROUTING_KEY="test-routing-key-value-7d6c"
 jwt_payload="$(printf '%s' '{"scope":"read:logs"}' | base64 | tr -d '=\n' | tr '/+' '_-')"
 readonly TOKEN="hdr.${jwt_payload}.sig-5b4a"
 
-# log <id> <type> [description] -> one log event
+# lid <n>: a 56-digit Auth0-style log id. lid 0 is the stub's "newest log".
+lid() { printf '90020261128%045d' "$1"; }
+
+# log <id> <type> [description] -> one log event, with free text and an IP
+# that must never reach PagerDuty.
 log() { jq -n -c --arg id "$1" --arg t "$2" --arg d "${3:-}" \
   '{log_id: $id, type: $t, date: "2026-11-28T08:00:00.000Z", description: $d,
-    ip: "203.0.113.9", user_name: "eve@example.com", user_id: "auth0|u1"}'; }
+    ip: "203.0.113.9", user_name: "eve@example.com", user_id: "auth0|5f7c8ec7c33c6c004bbafe82"}'; }
 
-# Page L00: P001..P100 (P010 limit_wc, P050 pwd_leak). Page P100: Q01..Q03
-# (Q02 gd_tenant_update). Page P049 (the resume case): P050..P100, Q01..Q03.
+# Page lid0: lid1..lid100 (lid10 limit_wc, lid50 pwd_leak). Page lid100:
+# lid101..lid103 (lid102 gd_tenant_update). Page lid49 (the resume case):
+# lid50..lid100, lid101..lid103.
 make_pages() {
-  local dir="$1" i id
+  local dir="$1" i
   mkdir -p "$dir"
   {
     i=1
     while [ "$i" -le 100 ]; do
-      id="$(printf 'P%03d' "$i")"
-      case "$id" in
-        P010) log "$id" limit_wc "Blocked: too many attempts from 203.0.113.9 for eve@example.com" ;;
-        P050) log "$id" pwd_leak "Leaked password from 2001:db8::9" ;;
-        *) log "$id" s "Success Login" ;;
+      case "$i" in
+        10) log "$(lid "$i")" limit_wc "Blocked: too many attempts from 203.0.113.9 for eve@example.com" ;;
+        50) log "$(lid "$i")" pwd_leak "Leaked password from 2001:db8::9" ;;
+        *) log "$(lid "$i")" s "Success Login" ;;
       esac
       i=$((i + 1))
     done
-  } | jq -s -c . >"$dir/L00.json"
-  { log Q01 s; log Q02 gd_tenant_update "Multi-factor tenant settings updated"; log Q03 s; } | jq -s -c . >"$dir/P100.json"
-  jq -c --slurpfile tail "$dir/P100.json" '.[49:] + $tail[0]' "$dir/L00.json" >"$dir/P049.json"
+  } | jq -s -c . >"$dir/$(lid 0).json"
+  { log "$(lid 101)" s; log "$(lid 102)" gd_tenant_update "Multi-factor tenant settings updated"; log "$(lid 103)" s; } |
+    jq -s -c . >"$dir/$(lid 100).json"
+  jq -c --slurpfile tail "$dir/$(lid 100).json" '.[49:] + $tail[0]' "$dir/$(lid 0).json" >"$dir/$(lid 49).json"
 }
 
 # new_case <name>: fresh stub state and watcher state under $tmp/<name>.
@@ -101,7 +108,7 @@ set_checkpoint() { printf '%s\n' "$1" >"$case_dir/state/checkpoint"; }
 run_watch() {
   out="$(env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS \
     PATH="$stub_dir:$PATH" STUB_STATE="$case_dir/stub" \
-    AUTH0_DOMAIN=tenant.example.test AUTH0_LOGWATCH_CLIENT_ID=test-client-id \
+    AUTH0_DOMAIN=tenant.auth0.test AUTH0_LOGWATCH_CLIENT_ID=test-client-id \
     AUTH0_LOGWATCH_CLIENT_SECRET="$CLIENT_SECRET" PD_KEY_AUTH0="$ROUTING_KEY" \
     AUTH0_LOGWATCH_STATE_DIR="$case_dir/state" GITHUB_OUTPUT="$case_dir/output.txt" \
     "$@" "$BASH" "$watch" 2>&1 </dev/null)"
@@ -117,7 +124,7 @@ run_watch_limited() {
   mkdir -p "$case_dir/tmpdir"
   env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS \
     PATH="$stub_dir:$PATH" STUB_STATE="$case_dir/stub" TMPDIR="$case_dir/tmpdir" \
-    AUTH0_DOMAIN=tenant.example.test AUTH0_LOGWATCH_CLIENT_ID=test-client-id \
+    AUTH0_DOMAIN=tenant.auth0.test AUTH0_LOGWATCH_CLIENT_ID=test-client-id \
     AUTH0_LOGWATCH_CLIENT_SECRET="$CLIENT_SECRET" PD_KEY_AUTH0="$ROUTING_KEY" \
     AUTH0_LOGWATCH_STATE_DIR="$case_dir/state" GITHUB_OUTPUT="$case_dir/output.txt" \
     "$@" "$BASH" "$watch" >"$case_dir/out.txt" 2>&1 </dev/null &
@@ -136,13 +143,27 @@ checkpoint_is() { [ "$(cat "$case_dir/state/checkpoint" 2>/dev/null)" = "$1" ]; 
 changed_flag() { grep -q '^checkpoint_changed=true$' "$case_dir/output.txt"; }
 no_changed_flag() { ! grep -q checkpoint_changed "$case_dir/output.txt"; }
 pd_count_is() { [ "$(cat "$case_dir/stub/pd-count" 2>/dev/null || echo 0)" = "$1" ]; }
-dedups_are() { [ "$(cat "$case_dir"/stub/pd-*.json 2>/dev/null | jq -r -s 'map(.dedup_key) | join(" ")')" = "$1" ]; }
+# Every event the PagerDuty stub received, in order (pd-1.json, pd-2.json, ...).
+pd_events() {
+  local i=1 n
+  n="$(cat "$case_dir/stub/pd-count" 2>/dev/null || echo 0)"
+  while [ "$i" -le "$n" ]; do
+    cat "$case_dir/stub/pd-$i.json" 2>/dev/null
+    echo
+    i=$((i + 1))
+  done
+}
+dedups_are() { [ "$(pd_events | jq -r -s 'map(.dedup_key) | join(" ")')" = "$1" ]; }
 requests_match() { # <pattern> <expected count>
   local n
   n="$(grep -c -- "$1" "$case_dir/stub/requests.log" 2>/dev/null)"
   [ "${n:-0}" = "$2" ]
 }
-pd_events_clean() { ! cat "$case_dir"/stub/pd-*.json | grep -E -q '@|203\.0\.113|2001:db8'; }
+pd_events_clean() { ! pd_events | grep -E -q '@|203\.0\.113|2001:db8|eve|Success Login|Leaked password'; }
+# Every event PagerDuty received matches the independent schema (with routing_key).
+pd_schema_ok() {
+  [ "$(pd_events | jq -s -c -L "$tests_dir" 'include "alert-schema"; [.[] | alert_problems(true)[]] | unique')" = "[]" ]
+}
 out_has() { printf '%s' "$out" | grep -q -- "$1"; }
 not_in_out() { ! printf '%s' "$out" | grep -F -q -- "$1"; }
 # No secret in curl argv or in the script's output.
@@ -161,65 +182,66 @@ echo "== first run (no checkpoint)"
 new_case first
 run_watch
 expect "exit 0" [ "$rc" -eq 0 ]
-expect "saves the newest log_id (L00) as the checkpoint" checkpoint_is L00
+expect "saves the newest log_id as the checkpoint" checkpoint_is "$(lid 0)"
 expect "sets checkpoint_changed=true" changed_flag
 expect "sends no alerts" pd_count_is 0
 expect "uses search mode: sort=date:-1, per_page=1" requests_match 'logs?sort=date:-1&per_page=1&page=0' 1
 expect "token request: client_credentials, Management API audience, no scope param" \
-  jq -e '.grant_type == "client_credentials" and .audience == "https://tenant.example.test/api/v2/" and (has("scope") | not)' "$case_dir/stub/token-request.json"
+  jq -e '.grant_type == "client_credentials" and .audience == "https://tenant.auth0.test/api/v2/" and (has("scope") | not)' "$case_dir/stub/token-request.json"
 expect "bearer token sent through curl's stdin config, not argv" grep -q -F "Authorization: Bearer $TOKEN" "$case_dir/stub/auth-config.txt"
 expect "no secret in curl argv or output" no_secret_leaks
 
 echo "== two pages with alerts"
 new_case pages
-set_checkpoint L00
+set_checkpoint "$(lid 0)"
 run_watch
 expect "exit 0" [ "$rc" -eq 0 ]
-expect "pages from=L00 then from=P100, take=100" \
-  [ "$(grep -o 'from=[A-Z0-9]*&take=100' "$case_dir/stub/requests.log" | tr '\n' ' ')" = "from=L00&take=100 from=P100&take=100 " ]
-expect "three alerts, in log order" dedups_are "auth0-P010 auth0-P050 auth0-Q02"
-expect "checkpoint advanced to the last log (Q03)" checkpoint_is Q03
+expect "pages from=lid0 then from=lid100, take=100" \
+  [ "$(grep -o 'from=[0-9]*&take=100' "$case_dir/stub/requests.log" | tr '\n' ' ')" = "from=$(lid 0)&take=100 from=$(lid 100)&take=100 " ]
+expect "three alerts, in log order" dedups_are "auth0-$(lid 10) auth0-$(lid 50) auth0-$(lid 102)"
+expect "checkpoint advanced to the last log" checkpoint_is "$(lid 103)"
 expect "sets checkpoint_changed=true" changed_flag
 expect "routing key added from the environment" \
-  [ "$(cat "$case_dir"/stub/pd-*.json | jq -r -s 'map(.routing_key) | unique | join(",")')" = "$ROUTING_KEY" ]
-expect "no email or IP in any PagerDuty event" pd_events_clean
+  [ "$(pd_events | jq -r -s 'map(.routing_key) | unique | join(",")')" = "$ROUTING_KEY" ]
+expect "every event sent to PagerDuty matches the schema (with routing_key)" pd_schema_ok
+expect "no free text, email or IP in any PagerDuty event" pd_events_clean
 expect "log line has log/page counts only (no alert count)" out_has 'Read 103 new log(s) over 2 page(s)\.$'
 expect "no secret in curl argv or output" no_secret_leaks
 
 echo "== PagerDuty failure holds the checkpoint, next run resumes"
 new_case failure
-set_checkpoint L00
-run_watch STUB_PD_FAIL_DEDUP=auth0-P050
+set_checkpoint "$(lid 0)"
+run_watch STUB_PD_FAIL_DEDUP="auth0-$(lid 50)"
 expect "exit 1" [ "$rc" -eq 1 ]
 expect "error names the failed alert, not its content" out_has '::error title=PagerDuty alert failed::HTTP 500'
-expect "P010 sent once, P050 tried twice (one retry)" dedups_are "auth0-P010 auth0-P050 auth0-P050"
-expect "checkpoint stops just before the failed log (P049)" checkpoint_is P049
+expect "lid10 sent once, lid50 tried twice (one retry)" dedups_are "auth0-$(lid 10) auth0-$(lid 50) auth0-$(lid 50)"
+expect "checkpoint stops just before the failed log (lid49)" checkpoint_is "$(lid 49)"
 expect "progress still saved (checkpoint_changed=true)" changed_flag
 rm -f "$case_dir"/stub/pd-*.json "$case_dir/stub/pd-count"
 : >"$case_dir/output.txt"
 run_watch
 expect "resume run: exit 0" [ "$rc" -eq 0 ]
-expect "resume run: starts from P049" requests_match 'from=P049&take=100' 1
-expect "resume run: sends P050 and Q02 only" dedups_are "auth0-P050 auth0-Q02"
-expect "resume run: checkpoint Q03" checkpoint_is Q03
+expect "resume run: starts from lid49" requests_match "from=$(lid 49)&take=100" 1
+expect "resume run: sends lid50 and lid102 only" dedups_are "auth0-$(lid 50) auth0-$(lid 102)"
+expect "resume run: checkpoint lid103" checkpoint_is "$(lid 103)"
 
 echo "== token scope must be exactly read:logs"
 new_case scopes
-set_checkpoint L00
+set_checkpoint "$(lid 0)"
 jq -n -c --arg t "$TOKEN" '{access_token: $t, scope: "read:logs update:clients"}' >"$case_dir/stub/token-response.json"
 run_watch
 expect "extra scope -> exit 1" [ "$rc" -eq 1 ]
 expect "error does not name the scopes (public log)" out_has 'The token has scopes other than read:logs (names not logged'
 expect "scope names not printed" not_in_out update:clients
 expect "no logs requested" requests_match 'api/v2/logs' 0
-expect "checkpoint untouched" checkpoint_is L00
+expect "checkpoint untouched" checkpoint_is "$(lid 0)"
 expect "no checkpoint_changed output" no_changed_flag
 
 new_case jwtscope
 jq -n -c --arg t "$TOKEN" '{access_token: $t}' >"$case_dir/stub/token-response.json"
 run_watch
 expect "no scope field -> read from the JWT payload, run proceeds" [ "$rc" -eq 0 ]
-expect "first run completes" checkpoint_is L00
+expect "first run completes" checkpoint_is "$(lid 0)"
 
 new_case noscope
 jq -n -c '{access_token: "opaque-token-no-scope"}' >"$case_dir/stub/token-response.json"
@@ -237,77 +259,112 @@ expect "token 401 message" out_has 'HTTP 401, exit 0, error "access_denied"'
 expect "token 401 -> not retried" requests_match 'oauth/token' 1
 
 new_case ratelimit
-set_checkpoint L00
-echo 429 >"$case_dir/stub/status-L00"
+set_checkpoint "$(lid 0)"
+echo 429 >"$case_dir/stub/status-$(lid 0)"
 run_watch
 expect "429 -> warning, exit 0" [ "$rc" -eq 0 ]
-expect "429 -> retried once" requests_match 'from=L00' 2
-expect "429 -> checkpoint untouched" checkpoint_is L00
+expect "429 -> retried once" requests_match "from=$(lid 0)" 2
+expect "429 -> checkpoint untouched" checkpoint_is "$(lid 0)"
 expect "429 -> no checkpoint_changed" no_changed_flag
 
 new_case malformed
-set_checkpoint L00
-echo '{"oops":1}' >"$case_dir/stub/pages/L00.json"
+set_checkpoint "$(lid 0)"
+echo '{"oops":1}' >"$case_dir/stub/pages/$(lid 0).json"
 run_watch
 expect "non-array page -> exit 1" [ "$rc" -eq 1 ]
-expect "non-array page -> checkpoint untouched" checkpoint_is L00
+expect "non-array page -> checkpoint untouched" checkpoint_is "$(lid 0)"
 
 new_case badid
-set_checkpoint L00
-echo '[{"log_id":"bad id/1","type":"limit_wc","date":"2026-11-28T08:00:00.000Z"},{"log_id":"Z01","type":"s"}]' >"$case_dir/stub/pages/L00.json"
+set_checkpoint "$(lid 0)"
+jq -n -c --arg next "$(lid 999)" '[{log_id: "bad id/1", type: "limit_wc", date: "2026-11-28T08:00:00.000Z"},
+  {log_id: $next, type: "s"}]' >"$case_dir/stub/pages/$(lid 0).json"
 run_watch
 expect "malformed log_id -> no wedge: exit 0" [ "$rc" -eq 0 ]
-expect "malformed log_id -> its alert still sent with a noid dedup_key" dedups_are "auth0-noid-2026-11-28T080000000Z-limit_wc"
-expect "malformed log_id -> checkpoint moves to the next valid log (Z01)" checkpoint_is Z01
+expect "malformed log_id -> alert still sent with a noid dedup_key from type and date" dedups_are "auth0-noid-limit_wc-20261128080000000"
+expect "malformed log_id -> checkpoint moves to the next valid log" checkpoint_is "$(lid 999)"
 expect "malformed log_id -> warning logged" out_has 'had no valid log_id'
 
 new_case badcheckpoint
 printf '../../etc\n' >"$case_dir/state/checkpoint"
 run_watch
-expect "malformed saved checkpoint -> ignored, treated as first run" checkpoint_is L00
+expect "malformed saved checkpoint -> ignored, treated as first run" checkpoint_is "$(lid 0)"
+
+new_case alphacheckpoint
+printf 'L00\n' >"$case_dir/state/checkpoint"
+run_watch
+expect "non-numeric saved checkpoint -> ignored, treated as first run" checkpoint_is "$(lid 0)"
 
 new_case budget
-set_checkpoint L00
+set_checkpoint "$(lid 0)"
 run_watch AUTH0_LOGWATCH_TIME_BUDGET=0
 expect "time budget 0 -> exit 0, stops before paging" [ "$rc" -eq 0 ]
 expect "time budget 0 -> says it stopped early" out_has 'Stopped early: time budget reached'
 expect "time budget 0 -> no logs requested" requests_match 'api/v2/logs' 0
 
 new_case reset
-set_checkpoint P100
+set_checkpoint "$(lid 100)"
 run_watch AUTH0_LOGWATCH_RESET=1
-expect "reset -> re-baselines to the newest log" checkpoint_is L00
+expect "reset -> re-baselines to the newest log" checkpoint_is "$(lid 0)"
 expect "reset -> no alerts" pd_count_is 0
+
+echo "== plant: hostile values in every field never reach PagerDuty or the log"
+new_case plant
+set_checkpoint "$(lid 0)"
+"$BASH" "$tests_dir/plant-corpus.sh" >"$case_dir/corpus.json"
+jq -c --arg base "$(lid 0 | cut -c1-40)" '. as $hs | [range(0; $hs | length) as $i | $hs[$i] as $h
+  | ($base + ((1000 + $i * 10) | tostring)) as $p
+  | {log_id: ($p + "0"), type: "limit_wc", date: $h, description: $h, client_name: $h, connection: $h,
+     user_agent: $h, user_name: $h, user_id: $h, client_id: $h, connection_id: $h, ip: $h,
+     details: {request: {body: $h, method: $h}, response: {statusCode: $h}}, ($h): $h},
+    {log_id: ($p + "1"), type: "fapi", date: "2026-11-28T08:00:00.000Z", description: $h,
+     details: {request: {method: $h}, response: {statusCode: $h}}},
+    {log_id: ($p + "2"), type: "f", date: "2026-11-28T08:00:00.000Z", client_name: "All Applications", connection: $h},
+    {log_id: $h, type: "limit_wc", date: "2026-11-28T08:00:00.000Z", description: $h}
+  ]' "$case_dir/corpus.json" >"$case_dir/stub/pages/$(lid 0).json"
+run_watch
+n_hostile="$(jq 'length' "$case_dir/corpus.json")"
+expect "plant: exit 0" [ "$rc" -eq 0 ]
+expect "plant: 4 alerts per hostile value reached PagerDuty" pd_count_is $((4 * n_hostile))
+expect "plant: every event sent to PagerDuty matches the schema" pd_schema_ok
+pd_events >"$case_dir/pd-all.json"
+printf '%s' "$out" >"$case_dir/out-all.txt"
+leaked="$(jq -n -c --rawfile pd "$case_dir/pd-all.json" --rawfile log "$case_dir/out-all.txt" --slurpfile corpus "$case_dir/corpus.json" \
+  '($corpus[0] + ["PLNT", "plnt", "SYNTHETIC", "TAIL", "example", "@", "eyJh", "ewog", "eyB9", "%40",
+    "3221225985", "203.0.113", "2001:db8", "Alice", "neil"])
+   | map(select(. as $n | $n != "" and (($pd | contains($n)) or ($log | contains($n)))))')"
+expect "plant: no planted value or marker in any PagerDuty event or the Actions log" [ "$leaked" = "[]" ]
+[ "$leaked" = "[]" ] || echo "      leaked: $leaked"
 
 echo "== huge entry cannot stall a page (R3 P2)"
 new_case huge
-set_checkpoint L00
-jq -n -c --argjson n 209716 '[
-    {log_id: "H01", type: "limit_wc", date: "2026-11-28T08:00:00.000Z", description: ("%2540" * $n), user_id: ("%2540" * $n)},
-    {log_id: "N01", type: "pwd_leak", date: "2026-11-28T08:00:01.000Z", description: "Leaked password"},
-    {log_id: "N02", type: "s", date: "2026-11-28T08:00:02.000Z"},
-    {log_id: "N03", type: "gd_tenant_update", date: "2026-11-28T08:00:03.000Z"}
-  ]' >"$case_dir/stub/pages/L00.json"
+set_checkpoint "$(lid 0)"
+jq -n -c --argjson n 209716 --arg h1 "$(lid 201)" --arg n1 "$(lid 202)" --arg n2 "$(lid 203)" --arg n3 "$(lid 204)" '[
+    {log_id: $h1, type: "limit_wc", date: "2026-11-28T08:00:00.000Z", description: ("%2540" * $n), user_id: ("%2540" * $n), ip: ("%2540" * $n)},
+    {log_id: $n1, type: "pwd_leak", date: "2026-11-28T08:00:01.000Z", description: "Leaked password"},
+    {log_id: $n2, type: "s", date: "2026-11-28T08:00:02.000Z"},
+    {log_id: $n3, type: "gd_tenant_update", date: "2026-11-28T08:00:03.000Z"}
+  ]' >"$case_dir/stub/pages/$(lid 0).json"
 run_watch_limited 30 AUTH0_LOGWATCH_TIME_BUDGET=2
 expect "1 MiB entry + 2s budget: run finishes, exit 0" [ "$rc" -eq 0 ]
-expect "1 MiB entry + 2s budget: the normal entries are alerted too" dedups_are "auth0-H01 auth0-N01 auth0-N03"
-expect "1 MiB entry + 2s budget: checkpoint moves past L00 to N03" checkpoint_is N03
-expect "1 MiB entry: its fields are withheld in the alert" \
-  jq -e '.payload.custom_details.description == "[withheld]" and .payload.custom_details.user_id == "[withheld]"' "$case_dir/stub/pd-1.json"
+expect "1 MiB entry + 2s budget: the normal entries are alerted too" dedups_are "auth0-$(lid 201) auth0-$(lid 202) auth0-$(lid 204)"
+expect "1 MiB entry + 2s budget: checkpoint moves past lid0 to the last log" checkpoint_is "$(lid 204)"
+expect "1 MiB entry: its fields are withheld and no description is sent" \
+  jq -e '.payload.custom_details | .user_id == "[withheld]" and .ip_class == "[withheld]" and (has("description") | not)' "$case_dir/stub/pd-1.json"
 
 echo "== a run killed mid-page keeps its progress (R3 P2)"
 new_case killed
-set_checkpoint L00
+set_checkpoint "$(lid 0)"
 {
-  log K01 limit_wc "Blocked"
-  log K02 s
-  log K03 pwd_leak "Leaked password"
-  log K04 s
-} | jq -s -c . >"$case_dir/stub/pages/L00.json"
-run_watch_limited 4 STUB_PD_HANG_DEDUP=auth0-K03 STUB_PD_HANG_SECONDS=8
-expect "the run was killed while PagerDuty hung on K03" [ "$rc" -eq 143 ]
-expect "K01 was alerted before the hang" jq -e '.dedup_key == "auth0-K01"' "$case_dir/stub/pd-1.json"
-expect "the checkpoint file already holds K02 (past alerted K01, before unsent K03)" checkpoint_is K02
+  log "$(lid 301)" limit_wc "Blocked"
+  log "$(lid 302)" s
+  log "$(lid 303)" pwd_leak "Leaked password"
+  log "$(lid 304)" s
+} | jq -s -c . >"$case_dir/stub/pages/$(lid 0).json"
+run_watch_limited 4 STUB_PD_HANG_DEDUP="auth0-$(lid 303)" STUB_PD_HANG_SECONDS=8
+expect "the run was killed while PagerDuty hung on lid303" [ "$rc" -eq 143 ]
+# shellcheck disable=SC2016 # $d is a jq variable, not a shell one
+expect "lid301 was alerted before the hang" jq -e --arg d "auth0-$(lid 301)" '.dedup_key == $d' "$case_dir/stub/pd-1.json"
+expect "the checkpoint file already holds lid302 (past alerted lid301, before unsent lid303)" checkpoint_is "$(lid 302)"
 expect "checkpoint_changed=true was already written" changed_flag
 
 echo "== time budget clock never fires early (R5 P3)"

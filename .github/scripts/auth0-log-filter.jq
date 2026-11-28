@@ -1,4 +1,18 @@
-# Auth0 log classification and redaction for auth0-log-watch.sh (LAV-258).
+# Auth0 log -> PagerDuty event for auth0-log-watch.sh (LAV-258).
+#
+# STRUCTURED FIELDS ONLY (decision: Kadeem, 2026-11-28). No free text from an
+# Auth0 log ever reaches PagerDuty: no description, client or connection name,
+# user agent, request/response details or unknown keys. Every alert is BUILT
+# FROM SCRATCH with explicit object constructors (see to_alert). Each value is
+# either a constant from a fixed table, or the output of a validator below
+# that returns:
+#   - the value, only if it matches a strict ASCII pattern anchored with \A..\z
+#     (or a constant looked up in a fixed table), or
+#   - the constant "[withheld]" if the field is present but fails validation, or
+#   - null if an OPTIONAL field is absent (user_id, client_id, connection_id,
+#     ip_class, method, status).
+# Required fields (log_id, date) are "[withheld]" when absent or invalid.
+# Responders open the full log in the Auth0 Dashboard by log_id.
 #
 # A jq module: definitions only. Use it with
 #   jq -r -L .github/scripts --arg source <domain> \
@@ -9,396 +23,301 @@
 #   ok <log_id> <PagerDuty Events API v2 trigger event as JSON, or null>
 #   noid - <event or null>      (log without a valid log_id)
 # The event has no routing_key; the caller adds it from the environment.
-#
-# Event codes and labels come from Auth0's log event type codes page:
-#   https://auth0.com/docs/deploy-monitor/logs/log-event-type-codes
-# The admin (Dashboard) matching is a heuristic; see is_dashboard below and
-# the LAV-258 pull request for which parts the docs define and which they don't.
 
-# --- Redaction --------------------------------------------------------------
-# Over-redacting is acceptable; leaking an email, IP, user ID or credential
-# into PagerDuty is not. Free text is decoded first, then redacted, then
-# checked; anything that still looks encoded is withheld (fail closed).
+def withheld: "[withheld]";
 
-def hexval:
-  ascii_downcase | explode
-  | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end));
-
-# NUL, surrogates and out-of-range values become U+FFFD instead of erroring.
-def safe_codepoint:
-  if . <= 0 or . > 1114111 or (. >= 55296 and . <= 57343) then 65533 else . end;
-
-# Common escapes that can hide "@", ":" or ".": \uXXXX, \xXX, %XX,
-# &#NN; / &#xNN; and a few named HTML entities.
-def decode_once:
-  gsub("\\\\u(?<h>[0-9A-Fa-f]{4})"; [.h | hexval | safe_codepoint] | implode)
-  | gsub("\\\\x(?<h>[0-9A-Fa-f]{2})"; [.h | hexval | safe_codepoint] | implode)
-  | gsub("%(?<h>[0-9A-Fa-f]{2})"; [.h | hexval | safe_codepoint] | implode)
-  | gsub("&#[xX](?<h>[0-9A-Fa-f]{1,6});?"; [.h | hexval | safe_codepoint] | implode)
-  | gsub("&#(?<d>[0-9]{1,7});?"; [.d | tonumber | safe_codepoint] | implode)
-  | gsub("(?i)&commat;"; "@") | gsub("(?i)&period;"; ".") | gsub("(?i)&colon;"; ":")
-  | gsub("(?i)&quot;"; "\"") | gsub("(?i)&amp;"; "&");
-
-# Three passes, so double and triple encoding (%2540) is undone too.
-def decode_escapes: decode_once | decode_once | decode_once;
-
-# Line separators become one space BEFORE any redaction, so nothing can hide
-# behind a line break and no later whitespace step can splice text back:
-# CR, LF (so CRLF too), tab, vertical tab, form feed, NEL (U+0085), and the
-# Unicode line and paragraph separators (U+2028, U+2029).
-def normalize_separators:
-  ([133, 8232, 8233] | implode) as $unicode
-  | gsub("[\\r\\n\\t\\f\\x0b" + $unicode + "]+"; " ");
-
-# --- Secret keys in free text --------------------------------------------------
-# Text is a secret key when its NORMALIZED form contains one of these
-# fragments. Normalizing lowercases, maps look-alikes (@ and 4 -> a, 0 -> o,
-# 1 and ! -> i, $ and 5 -> s, 3 -> e) and drops every character that is not a
-# letter or digit, so separators, spacing and leetspeak cannot hide a key:
-# api-key, user_password, pass word, p a s s w o r d, P@ssw0rd, t0ken,
-# client name and clientName all match.
-def secret_fragments:
-  ["pass", "pwd", "secret", "token", "key", "auth", "cred", "sig", "session",
-   "cookie", "otp", "code", "bearer", "basic", "clientname", "connection"];
-
-def leet_map: {"@": "a", "4": "a", "0": "o", "1": "i", "!": "i", "$": "s", "5": "s", "3": "e"};
-
-# {n: normalized text, idx: index in the original text of each kept character}.
-def normalize_with_index:
-  leet_map as $leet
-  | [explode | to_entries[]
-     | ([.value] | implode | ascii_downcase) as $c
-     | ($leet[$c] // $c) as $m
-     | select($m | test("\\A[a-z0-9]\\z"))
-     | {c: $m, i: .key}]
-  | {n: (map(.c) | join("")), idx: map(.i)};
-
-def is_secret_name:
-  normalize_with_index.n as $n | [secret_fragments[] as $f | $n | contains($f)] | any;
-
-# Query parameters, measured after decoding: when a parameter NAME is a secret
-# key, its value is redacted up to the next & or the end of the field,
-# whichever comes first. Spaces do not end it: ?key=X%20TAIL -> ?key=[redacted].
-def redact_query_params:
-  gsub("(?<p>[?&;])(?<n>[^=&?#;\\s]{1,64})=(?<v>[^&]*)";
-       if (.n | is_secret_name) then "\(.p)\(.n)=[redacted]" else "\(.p)\(.n)=\(.v // "")" end);
-
-# Finds the FIRST secret fragment anywhere in the normalized field, extends it
-# to the end of the word it sits in (up to whitespace, : or =), and redacts
-# everything after that word to the end of the field, keeping only the
-# separator: `P@ssw0rd: A B` -> `P@ssw0rd: [redacted]`. Line separators were
-# normalized to spaces first, so this crosses what were line breaks. If
-# nothing follows the key word, there is nothing to redact.
-def redact_secret_keys:
-  . as $t
-  | normalize_with_index as $x
-  | [secret_fragments[] as $f | ($x.n | index($f)) as $p | select($p != null)
-     | {p: $p, e: ($p + ($f | length) - 1)}]
-  | if length == 0 then $t
-    else (min_by(.p) | $x.idx[.e] + 1) as $e
-    | ($e + ($t[$e:] | [match("\\A[^\\s:=]*")][0].length)) as $k
-    | $t[$k:] as $rest
-    | if ($rest | test("\\A\\s*\\z")) then $t
-      else $t[0:$k] + ($rest | [match("\\A[\"']?\\s*[:=]?\\s*")][0].string) + "[redacted]"
-      end
-    end;
-
-# Secret keys run BEFORE email redaction, so an email-shaped key such as
-# P@ss.word cannot be turned into [redacted-email] and lose its value's
-# redaction. Bare JWTs (eyJ...) are redacted last.
-def redact_secrets:
-  redact_query_params
-  | redact_secret_keys
-  | gsub("eyJ[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]{4,}\\.[A-Za-z0-9_-]*"; "[redacted-token]");
-
-# Emails need a dot in the domain and never contain : or =, so a key such as
-# P@ssword: is not mistaken for one. Anything with @ that is left fails the
-# output character checks and is withheld.
-def redact_emails:
-  # Quoted local parts, including escaped quotes ("sample\"local"@example.com) ...
-  gsub("\"(?:[^\"\\\\]|\\\\.)*\"@[^\\s@<>()\"',;|:=]+"; "[redacted-email]")
-  # ... then everything else around an @, including a bare @domain.
-  | gsub("[^\\s@<>()\\[\\]\"',;|:=]*@[^\\s@<>()\"',;|:=]*\\.[^\\s@<>()\"',;|:=]+"; "[redacted-email]");
-
-# Auth0 user IDs in free text: <provider>|<id>, e.g. auth0|5f7c...,
-# google-oauth2|1234, samlp|corp|user@example.com.
-def redact_user_ids:
-  gsub("[A-Za-z0-9][A-Za-z0-9_.-]*\\|[^\\s\"'<>()\\[\\]{},;]+"; "[redacted-user-id]");
-
-# No lookbehind, so an address glued to a word or a colon (from2001:db8::1,
-# IP:2001:db8::1) is still caught. The price is that a hex word before "::"
-# (std::vector -> st[redacted-ip]vector) is over-redacted, which is fine.
-def redact_ipv6:
-  # Compressed forms: hex before "::" (2001:db8::1, fe80::) or after it
-  # (::1, ::ffff:1.2.3.4) ...
-  gsub("(?:[0-9A-Fa-f]{1,4}:){1,7}:[0-9A-Fa-f:.]*|::[0-9A-Fa-f]{1,4}[0-9A-Fa-f:.]*"; "[redacted-ip]")
-  # ... and full forms with 4 to 8 groups. Times like 12:30:45 have only
-  # 3 groups and are left alone.
-  | gsub("[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){3,7}(?:\\.[0-9]{1,3}){0,3}"; "[redacted-ip]");
-
-def redact_ipv4:
-  gsub("(?<![0-9])(?:[0-9]{1,3}\\.){3}[0-9]{1,3}(?![0-9])"; "[redacted-ip]");
-
-# Decode, normalize line separators, then redact credentials, emails and IPs.
-def redact:
-  if . == null then null
-  else tostring | decode_escapes | normalize_separators | redact_secrets | redact_emails | redact_ipv6 | redact_ipv4
-  end;
-
-# For free text (description, client_name, connection): also redacts user IDs.
-def redact_text:
-  if . == null then null
-  else tostring | decode_escapes | normalize_separators | redact_secrets | redact_user_ids | redact_emails | redact_ipv6 | redact_ipv4
-  end;
-
-# --- Strict output checks (fail closed) --------------------------------------
-# Every forwarded field must be a string, pure ASCII, match a strict per-field
-# character set, be length-capped, and not look Base64- or JWT-encoded.
-# Anything else becomes the fixed placeholder "[withheld]".
-
-# Hard cap on any raw string BEFORE decoding or regex work, so one huge log
-# entry cannot stall the filter (decoding 1 MiB of %2540 took over 60 s).
-# Objects and arrays are replaced by a small marker; they are never forwarded.
+# --- Input cap -----------------------------------------------------------------
+# Every field the filter reads is capped before any regex work, so one huge
+# log entry cannot stall a page. Objects and arrays where a scalar is expected
+# become a small marker (they always fail validation).
 def raw_cap:
-  if type == "string" then .[0:2048]
-  elif type == "object" or type == "array" then {non_string: true}
+  if type == "string" then .[0:256]
+  elif type == "object" or type == "array" then {non_scalar: true}
   else . end;
 
-# Our own placeholders (with any `key=` / `key: ` in front of them), removed
-# before the encoded-text checks below.
-def strip_placeholders:
-  gsub("[A-Za-z0-9_]+[\"']?\\s*[:=]\\s*[\"']?\\[redacted\\][\"']?"; " ")
-  | gsub("\\[(redacted|redacted-token|redacted-email|redacted-ip|redacted-user-id)\\]"; " ");
-
-# Looks like Base64 or base64url (an encoded email, IP or password): a run of
-# 16+ alphabet characters, a padded Base64 token (4-character groups ending in
-# = or ==), a run of 8+ that mixes letters and digits, or a run of 8+ with a
-# lowercase letter directly before an uppercase one. Ordinary words rarely
-# match; when they do, the text is withheld.
-def looks_base64:
-  strip_placeholders
-  | test("[A-Za-z0-9+/_-]{16,}")
-    or test("(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/_-]{4})+(?:[A-Za-z0-9+/_-]{2}==|[A-Za-z0-9+/_-]{3}=)(?![A-Za-z0-9+/=_-])")
-    or test("(?=[A-Za-z0-9+/_-]*[0-9])(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{8,}")
-    or test("(?=[A-Za-z0-9+/_-]*[a-z][A-Z])[A-Za-z0-9+/_-]{8,}");
-
-# Three dot-separated base64url segments: a JWT whatever its prefix (not only
-# eyJ), including an unsigned one with an empty signature (eyB9.e30.). It also
-# matches dotted host names such as manage.auth0.com, which are withheld too.
-def looks_jwt:
-  strip_placeholders
-  | test("[A-Za-z0-9_-]{2,}\\.[A-Za-z0-9_-]{2,}\\.[A-Za-z0-9_-]*");
-
-def looks_encoded: looks_base64 or looks_jwt;
-
-# Collapses whitespace after redaction. Line separators were already turned
-# into spaces before redaction, so this cannot join a redacted value to text.
-def squash: gsub("\\s+"; " ") | gsub("^ | $"; "");
-
-# Description: decoded, redacted, then allowlisted ASCII, not encoded-looking,
-# at most 500 characters (longer text is cut, with "...").
-def safe_text:
-  if . == null then null
-  elif type != "string" then "[withheld]"
-  else (raw_cap | redact_text | squash) as $t
-  | if $t == "" then null
-    elif ($t | test("\\A[A-Za-z0-9 .,:;!?'()\\[\\]/_+=#*-]*\\z") | not) or ($t | looks_encoded) then "[withheld]"
-    elif ($t | length) > 500 then $t[0:497] + "..."
-    else $t
-    end
-  end;
-
-# client_name and connection: same pipeline, a narrower character set, and
-# at most 128 characters (longer values are withheld, not cut).
-def safe_name:
-  if . == null then null
-  elif type != "string" then "[withheld]"
-  else (raw_cap | redact_text | squash) as $t
-  | if $t == "" then null
-    elif ($t | length) > 128
-      or ($t | test("\\A[A-Za-z0-9 ._:/()'\\[\\]-]*\\z") | not)
-      or ($t | looks_encoded) then "[withheld]"
-    else $t
-    end
-  end;
-
-# user_id: a strict allowlist, no pattern-based redaction. A value passes
-# unchanged ONLY when it is exactly <provider>|<id> (two segments, printable
-# ASCII, at most 128 characters) and the id has the provider's known shape:
-#   auth0, email, sms                              ^[0-9a-f]{24}$
-#   google-oauth2, github, apple, windowslive,
-#   facebook, twitter, linkedin                    ^[0-9]{1,32}$
-# Anything else becomes "<provider>|[withheld]" if the provider is one of
-# those or a known enterprise strategy (samlp, oidc, waad, ad, adfs,
-# pingfederate, okta), so every multi-segment enterprise ID is withheld.
-# Otherwise it becomes "[withheld]": an unrecognised provider string is never
-# echoed. Non-strings are "[withheld]"; null stays null.
-def hex_id_providers: ["auth0", "email", "sms"];
-def numeric_id_providers: ["google-oauth2", "github", "apple", "windowslive", "facebook", "twitter", "linkedin"];
-def enterprise_strategies: ["samlp", "oidc", "waad", "ad", "adfs", "pingfederate", "okta"];
-
-def safe_user_id:
-  if . == null then null
-  elif type != "string" then "[withheld]"
-  else raw_cap as $raw
-  | ($raw | split("|")) as $parts
-  | $parts[0] as $provider
-  | if ($parts | length) == 2
-        and ($raw | length) <= 128
-        and ($raw | test("[\\x00-\\x1f\\x7f]") | not)
-        and ($raw | test("\\A[ -~]+\\z"))
-        and ((($provider | IN(hex_id_providers[])) and ($parts[1] | test("\\A[0-9a-f]{24}\\z")))
-          or (($provider | IN(numeric_id_providers[])) and ($parts[1] | test("\\A[0-9]{1,32}\\z"))))
-      then $raw
-    elif $provider | IN(hex_id_providers[], numeric_id_providers[], enterprise_strategies[]) then "\($provider)|[withheld]"
-    else "[withheld]"
-    end
-  end;
-
-# --- Classification ---------------------------------------------------------
-
-# Short labels based on the descriptions in Auth0's event code table.
-def type_label:
-  {
-    "limit_wc": "IP blocked after reaching the maximum failed logins into one account",
-    "limit_mu": "IP blocked after too many failed logins or sign-ups",
-    "limit_sul": "User temporarily blocked after the maximum logins per time period from one IP",
-    "pwd_leak": "Login attempted with a leaked password",
-    "signup_pwd_leak": "Signup attempted with a leaked password",
-    "reset_pwd_leak": "Password reset attempted with a leaked password",
-    "fapi": "Failed Management API operation",
-    "sapi": "Management API operation with a failure status",
-    "gd_tenant_update": "Multi-factor tenant settings updated",
-    "f": "Failed login",
-    "fp": "Failed login due to invalid password",
-    "fu": "Failed login due to invalid username",
-    "fs": "Failed signup"
-  }[(.type // "") | tostring] // "Auth0 log event";
-
-# True when client_name or connection names the Auth0 Dashboard. Auth0's docs
-# do not define a Dashboard value for these fields, so this matches the
-# examples named in LAV-258, exactly (case-insensitive, trimmed):
-# "All Applications" or "Auth0 Dashboard", or any value containing
-# manage.auth0.com. It does not match the bare word "dashboard": apps such as
-# "Dev Dashboard" would otherwise page on every failed login.
-def is_dashboard:
-  [.client_name, .connection]
-  | map((. // "") | tostring | ascii_downcase | gsub("^\\s+|\\s+$"; ""))
-  | any(. == "all applications" or . == "auth0 dashboard" or test("manage\\.auth0\\.com"));
-
-# Auth0 documents sapi as "Successful API Operation", so a sapi log should
-# never be a failure, and failed operations are fapi. As a defensive extra,
-# a sapi log whose details.response.statusCode is 400 or more counts as a
-# failure. That field is not in Auth0's schema docs; when it is missing, the
-# log does not page.
-def sapi_failed:
-  (try .details.response.statusCode catch null) as $status
-  | ($status | if type == "number" then .
-               elif type == "string" then (tonumber? // null)
-               else null end) as $code
-  | $code != null and $code >= 400;
-
-# {category, severity} for logs that should page, otherwise null.
-def classify:
-  ((.type // "") | tostring) as $t
-  | if $t | IN("limit_wc", "limit_mu", "limit_sul") then
-      {category: "brute-force", severity: "critical"}
-    elif $t | IN("pwd_leak", "signup_pwd_leak", "reset_pwd_leak") then
-      {category: "breached-password", severity: "error"}
-    elif $t == "fapi" or ($t == "sapi" and sapi_failed) then
-      {category: "management-api-failure", severity: "error"}
-    elif $t == "gd_tenant_update" then
-      {category: "mfa-settings-change", severity: "error"}
-    elif ($t | IN("f", "fp", "fu", "fs")) and is_dashboard then
-      {category: "admin-dashboard-failure", severity: "error"}
-    else
-      null
-    end;
-
-# --- PagerDuty event ----------------------------------------------------------
-
-def iso_date:
-  type == "string"
-  and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})\\z");
-
-# "Auth0 <type>: <fixed label> (<date>)". Built only from fixed vocabulary:
-# the type (stripped to [A-Za-z0-9_]), the label from type_label, and the date
-# only if it is a valid ISO timestamp. No free text from the log ever reaches
-# the summary, which PagerDuty fans out to SMS, push, email and chat. The
-# redacted description goes to custom_details.description instead.
-def summary_text:
-  . as $log
-  | (if ($log.date | iso_date) then $log.date else "unknown date" end) as $date
-  | (($log.type // "unknown") | tostring | gsub("[^A-Za-z0-9_]"; "") | .[0:40]) as $type
-  | "Auth0 \($type): \($log | type_label) (\($date))";
-
-# A log_id usable as a checkpoint and in a URL, or null.
-def valid_log_id:
-  (.log_id // null)
-  | if type == "string" and test("\\A[A-Za-z0-9]{1,128}\\z") then . else null end;
-
-# The trigger event for one log, or null if the log should not page.
-# Only these fields leave the log: type, date and log_id; and, in
-# custom_details only, the sanitized description (safe_text), client_name and
-# connection (safe_name) and the redacted user_id (safe_user_id). The raw log
-# is never included.
-# Auth0's schema requires log_id; if one is ever missing or malformed, the
-# dedup_key falls back to the log's date and type so retries still dedupe.
-def to_alert($source):
-  . as $log
-  | classify as $class
-  | ($log | valid_log_id) as $id
-  | if $class == null then null
-    else {
-      event_action: "trigger",
-      dedup_key: (if $id != null then "auth0-\($id)"
-                  else "auth0-noid-" + ((($log.date // "") | tostring) + "-" + (($log.type // "") | tostring) | gsub("[^A-Za-z0-9_-]"; "") | .[0:200])
-                  end),
-      payload: ({
-        summary: ($log | summary_text),
-        source: $source,
-        severity: $class.severity,
-        component: "auth0",
-        group: "auth0-log-watch",
-        class: $class.category,
-        custom_details: {
-          log_id: $id,
-          type: (($log.type // "") | tostring),
-          type_description: ($log | type_label),
-          category: $class.category,
-          description: ($log.description | safe_text),
-          user_id: ($log.user_id | safe_user_id),
-          client_name: ($log.client_name | safe_name),
-          connection: ($log.connection | safe_name)
-        }
-      }
-      + (if ($log.date | iso_date) then {timestamp: $log.date} else {} end)),
-      client: "LavaLabsAI/.github auth0-log-watch"
-    }
-    end;
-
-# One line per log: "ok <log_id> <alert JSON|null>", or "noid - <alert
-# JSON|null>" when the log_id is missing or malformed (the caller sends the
-# alert but cannot checkpoint at that log). The first two words are never
-# empty, so `read kind id alert` cannot shift fields.
-# Keeps only the fields the filter reads, each capped by raw_cap before any
-# regex work, so per-entry time is bounded however large the raw entry is.
+# Keeps only the fields the filter reads, each capped. Nothing else from the
+# input entry is ever looked at.
 def trim_entry:
   (if type == "object" then . else {} end) as $e
+  | (try $e.details.request.method catch null) as $method
+  | (try $e.details.response.statusCode catch null) as $status
   | {
       log_id: ($e.log_id | raw_cap),
       type: ($e.type | raw_cap),
       date: ($e.date | raw_cap),
-      description: ($e.description | raw_cap),
       user_id: ($e.user_id | raw_cap),
+      client_id: ($e.client_id | raw_cap),
+      connection_id: ($e.connection_id | raw_cap),
+      ip: ($e.ip | raw_cap),
+      method: ($method | raw_cap),
+      status: ($status | raw_cap),
+      # Read ONLY to decide is_dashboard; never forwarded.
       client_name: ($e.client_name | raw_cap),
-      connection: ($e.connection | raw_cap),
-      details: {response: {statusCode: ((try $e.details.response.statusCode catch null) | raw_cap)}}
+      connection: ($e.connection | raw_cap)
     };
+
+# --- Event type table ----------------------------------------------------------
+# Codes and labels from https://auth0.com/docs/deploy-monitor/logs/log-event-type-codes.
+# kind "management" adds method and status to custom_details.
+def event_types:
+  {
+    "limit_wc": {label: "IP blocked after reaching the maximum failed logins into one account", category: "brute-force", severity: "critical", outcome: "blocked", kind: "auth"},
+    "limit_mu": {label: "IP blocked after too many failed logins or sign-ups", category: "brute-force", severity: "critical", outcome: "blocked", kind: "auth"},
+    "limit_sul": {label: "User temporarily blocked after the maximum logins per time period from one IP", category: "brute-force", severity: "critical", outcome: "blocked", kind: "auth"},
+    "pwd_leak": {label: "Login attempted with a leaked password", category: "breached-password", severity: "error", outcome: "leaked-password", kind: "auth"},
+    "signup_pwd_leak": {label: "Signup attempted with a leaked password", category: "breached-password", severity: "error", outcome: "leaked-password", kind: "auth"},
+    "reset_pwd_leak": {label: "Password reset attempted with a leaked password", category: "breached-password", severity: "error", outcome: "leaked-password", kind: "auth"},
+    "fapi": {label: "Failed Management API operation", category: "management-api-failure", severity: "error", outcome: "failed", kind: "management"},
+    "sapi": {label: "Management API operation with a failure status", category: "management-api-failure", severity: "error", outcome: "failed", kind: "management"},
+    "gd_tenant_update": {label: "Multi-factor tenant settings updated", category: "mfa-settings-change", severity: "error", outcome: "config-change", kind: "auth"},
+    "f": {label: "Failed login", category: "admin-dashboard-failure", severity: "error", outcome: "failed", kind: "auth"},
+    "fp": {label: "Failed login due to invalid password", category: "admin-dashboard-failure", severity: "error", outcome: "failed", kind: "auth"},
+    "fu": {label: "Failed login due to invalid username", category: "admin-dashboard-failure", severity: "error", outcome: "failed", kind: "auth"},
+    "fs": {label: "Failed signup", category: "admin-dashboard-failure", severity: "error", outcome: "failed", kind: "auth"}
+  };
+
+# The table's own key for this type, or null. The OUTPUT is the table
+# constant, never the input string.
+def v_type:
+  . as $t
+  | if type != "string" then null
+    else first(event_types | keys[] | select(. == $t)) // null
+    end;
+
+# --- Validators ------------------------------------------------------------------
+
+# Auth0 log ids are long decimal strings (the docs show 56 digits).
+def v_log_id:
+  if type == "string" and test("\\A[0-9]{20,64}\\z") then . else withheld end;
+
+def days_in_month($y; $m):
+  if $m == 2 then (if ($y % 4 == 0 and $y % 100 != 0) or $y % 400 == 0 then 29 else 28 end)
+  elif ($m | IN(4, 6, 9, 11)) then 30
+  else 31
+  end;
+
+# UTC ISO 8601 with Z, optional milliseconds, and real calendar values.
+def v_date:
+  if type == "string"
+     and test("\\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,3})?Z\\z") then
+    (.[0:4] | tonumber) as $y | (.[5:7] | tonumber) as $mo | (.[8:10] | tonumber) as $d
+    | (.[11:13] | tonumber) as $h | (.[14:16] | tonumber) as $mi | (.[17:19] | tonumber) as $s
+    | if $y >= 2000 and $y <= 2099 and $mo >= 1 and $mo <= 12 and $d >= 1 and $d <= days_in_month($y; $mo)
+         and $h <= 23 and $mi <= 59 and $s <= 59
+      then . else withheld end
+  else withheld
+  end;
+
+# user_id: a strict allowlist. Passes unchanged ONLY as <provider>|<id> with
+# exactly two segments, printable ASCII, at most 128 characters, and:
+#   auth0, email, sms                                    id ^[0-9a-f]{24}$
+#   google-oauth2, github, apple, windowslive,
+#   facebook, twitter, linkedin                          id ^[0-9]{1,32}$ AND its
+#     value (ignoring leading zeros) is above 4294967295, so it cannot be a
+#     decimal-encoded IPv4 address (google-oauth2|3221225985 = 192.0.2.1).
+#     Real Google (21 digits), Facebook (15-17) and current Twitter IDs pass;
+#     GitHub IDs and pre-2010 Twitter IDs (10 digits or fewer) are withheld.
+# Anything else is "<provider>|[withheld]" when the provider is one of those
+# or an enterprise strategy (samlp, oidc, waad, ad, adfs, pingfederate, okta);
+# the provider in the output is the table constant. Otherwise "[withheld]".
+def hex_id_providers: ["auth0", "email", "sms"];
+def numeric_id_providers: ["google-oauth2", "github", "apple", "windowslive", "facebook", "twitter", "linkedin"];
+def enterprise_strategies: ["samlp", "oidc", "waad", "ad", "adfs", "pingfederate", "okta"];
+
+def above_ipv4_range:
+  sub("\\A0+"; "") as $v
+  | ($v | length) > 10 or (($v | length) == 10 and $v > "4294967295");
+
+def v_user_id:
+  if . == null then null
+  elif type != "string" then withheld
+  else . as $raw
+  | ($raw | split("|")) as $parts
+  | $parts[0] as $p
+  | (first((hex_id_providers + numeric_id_providers + enterprise_strategies)[] | select(. == $p)) // null) as $known
+  | if ($parts | length) == 2
+        and ($raw | length) <= 128
+        and ($raw | test("\\A[ -~]+\\z"))
+        and ((($known | IN(hex_id_providers[])) and ($parts[1] | test("\\A[0-9a-f]{24}\\z")))
+          or (($known | IN(numeric_id_providers[])) and ($parts[1] | test("\\A[0-9]{1,32}\\z")) and ($parts[1] | above_ipv4_range)))
+      then $raw
+    elif $known != null then "\($known)|[withheld]"
+    else withheld
+    end
+  end;
+
+# Auth0 client ids are 32 alphanumeric characters.
+def v_client_id:
+  if . == null then null
+  elif type == "string" and test("\\A[A-Za-z0-9]{32}\\z") then .
+  else withheld
+  end;
+
+# Auth0 connection ids are con_ plus 16 alphanumeric characters.
+def v_connection_id:
+  if . == null then null
+  elif type == "string" and test("\\Acon_[A-Za-z0-9]{16}\\z") then .
+  else withheld
+  end;
+
+# HTTP method: the OUTPUT is the table constant.
+def v_method:
+  if . == null then null
+  elif type != "string" then withheld
+  else {"get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE"}[ascii_downcase] // withheld
+  end;
+
+# HTTP status: an integer 100..599 (number, or a 3-digit string), output as a
+# freshly built number.
+def v_status:
+  if . == null then null
+  elif type == "number" then (if . == floor and . >= 100 and . <= 599 then floor else withheld end)
+  elif type == "string" and test("\\A[1-5][0-9]{2}\\z") then tonumber
+  else withheld
+  end;
+
+# --- ip_class: the class only, never the address ----------------------------------
+def hexval:
+  ascii_downcase | explode
+  | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end));
+
+def ipv4_octets:
+  if test("\\A(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}\\z")
+  then split(".") | map(tonumber)
+  else null
+  end;
+
+def ipv4_class:
+  .[0] as $a | .[1] as $b | .[2] as $c
+  | if $a == 127 then "loopback"
+    elif $a == 169 and $b == 254 then "link-local"
+    elif $a == 10 or ($a == 172 and $b >= 16 and $b <= 31) or ($a == 192 and $b == 168)
+      or ($a == 100 and $b >= 64 and $b <= 127) then "private"
+    elif $a == 0 or $a >= 224
+      or ($a == 192 and $b == 0 and $c == 2) or ($a == 198 and $b == 51 and $c == 100)
+      or ($a == 203 and $b == 0 and $c == 113) or ($a == 198 and ($b == 18 or $b == 19)) then "other"
+    else "public"
+    end;
+
+# Eight 16-bit groups, or null. Plain hex groups with at most one "::".
+def ipv6_groups:
+  if test("\\A[0-9A-Fa-f:]{2,39}\\z") | not then null
+  else split("::") as $halves
+  | if ($halves | length) > 2 then null
+    else ($halves | map(if . == "" then [] else split(":") end)) as $parts
+    | if ($parts | flatten | any(test("\\A[0-9A-Fa-f]{1,4}\\z") | not)) then null
+      elif ($halves | length) == 1 then (if ($parts[0] | length) == 8 then $parts[0] | map(hexval) else null end)
+      else (($parts[0] | length) + ($parts[1] | length)) as $n
+      | if $n > 7 then null else ($parts[0] + [range(8 - $n) | "0"] + $parts[1]) | map(hexval) end
+      end
+    end
+  end;
+
+def ipv6_class:
+  .[0] as $g0 | .[1] as $g1
+  | if all(.[]; . == 0) then "other"
+    elif (.[0:7] | all(.[]; . == 0)) and (.[7] == 1) then "loopback"
+    elif $g0 >= 65152 and $g0 <= 65215 then "link-local"
+    elif $g0 >= 64512 and $g0 <= 65023 then "private"
+    elif $g0 >= 65280 then "other"
+    elif $g0 == 8193 and $g1 == 3512 then "other"
+    elif $g0 >= 8192 and $g0 <= 16383 then "public"
+    else "other"
+    end;
+
+# "ipv4-public", "ipv6-link-local", ... (fixed set), "[withheld]" if
+# unparseable, null if absent. IPv4-mapped IPv6 (::ffff:a.b.c.d) counts as IPv4.
+def v_ip_class:
+  if . == null then null
+  elif type != "string" then withheld
+  else ipv4_octets as $v4
+  | if $v4 != null then "ipv4-" + ($v4 | ipv4_class)
+    elif test("\\A::[fF]{4}:") then ((.[7:] | ipv4_octets) as $m | if $m != null then "ipv4-" + ($m | ipv4_class) else withheld end)
+    else ipv6_groups as $v6 | if $v6 != null then "ipv6-" + ($v6 | ipv6_class) else withheld end
+    end
+  end;
+
+# --- Classification (reads input, outputs booleans and table keys only) ------------
+
+# True when client_name or connection names the Auth0 Dashboard (examples
+# from LAV-258: "All Applications", "Auth0 Dashboard", anything containing
+# manage.auth0.com). Only the boolean is forwarded, never the names.
+def is_dashboard:
+  [.client_name, .connection]
+  | map(if type == "string" then ascii_downcase | gsub("\\A\\s+|\\s+\\z"; "") else "" end)
+  | if any(.[]; . == "all applications" or . == "auth0 dashboard" or test("manage\\.auth0\\.com")) then true else false end;
+
+# The event_types key for a log that should page, or null.
+#   - sapi pages only with a failure status (>= 400); Auth0 documents sapi as
+#     a success, so this is defensive.
+#   - f, fp, fu, fs page only for the Auth0 Dashboard (is_dashboard).
+def classify:
+  (.type | v_type) as $k
+  | (.status | v_status) as $status
+  | if $k == null then null
+    elif $k == "sapi" then (if ($status | type) == "number" and $status >= 400 then $k else null end)
+    elif ($k | IN("f", "fp", "fu", "fs")) then (if is_dashboard then $k else null end)
+    else $k
+    end;
+
+# --- PagerDuty event, built from scratch --------------------------------------------
+
+def lookup_hint: "Open Auth0 Dashboard > Monitoring > Logs and search for this log_id";
+
+# The event source is the configured Auth0 domain (not log data), validated.
+def v_source:
+  if type == "string" and test("\\A[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\\z") then . else "auth0" end;
+
+def to_alert($source):
+  . as $e
+  | classify as $k
+  | if $k == null then null
+    else event_types[$k] as $m
+    | ($e.log_id | v_log_id) as $log_id
+    | ($e.date | v_date) as $date
+    | ($e.user_id | v_user_id) as $user_id
+    | ($e.client_id | v_client_id) as $client_id
+    | ($e.connection_id | v_connection_id) as $connection_id
+    | ($e | is_dashboard) as $dashboard
+    | ($e.ip | v_ip_class) as $ip_class
+    | (if $date == withheld then "unknown date" else $date end) as $when
+    | (if $log_id != withheld then "auth0-\($log_id)"
+       else "auth0-noid-\($k)-\(if $date != withheld then ($date | gsub("[^0-9]"; "")) else "nodate" end)"
+       end) as $dedup
+    | (if $m.kind == "management" then
+         {log_id: $log_id, type: $k, type_description: $m.label, category: $m.category, outcome: $m.outcome,
+          date: $date, user_id: $user_id, client_id: $client_id, connection_id: $connection_id,
+          is_dashboard: $dashboard, ip_class: $ip_class, method: ($e.method | v_method), status: ($e.status | v_status),
+          lookup: lookup_hint}
+       else
+         {log_id: $log_id, type: $k, type_description: $m.label, category: $m.category, outcome: $m.outcome,
+          date: $date, user_id: $user_id, client_id: $client_id, connection_id: $connection_id,
+          is_dashboard: $dashboard, ip_class: $ip_class,
+          lookup: lookup_hint}
+       end) as $details
+    | "Auth0 \($k): \($m.label) (\($when))" as $summary
+    | ($source | v_source) as $src
+    | {
+        event_action: "trigger",
+        dedup_key: $dedup,
+        payload: (if $date != withheld then
+                    {summary: $summary, source: $src, severity: $m.severity, component: "auth0",
+                     group: "auth0-log-watch", class: $m.category, timestamp: $date, custom_details: $details}
+                  else
+                    {summary: $summary, source: $src, severity: $m.severity, component: "auth0",
+                     group: "auth0-log-watch", class: $m.category, custom_details: $details}
+                  end),
+        client: "LavaLabsAI/.github auth0-log-watch"
+      }
+    end;
+
+# The checkpoint id for the caller (same rule as log_id), or null.
+def checkpoint_id:
+  .log_id | if type == "string" and test("\\A[0-9]{20,64}\\z") then . else null end;
 
 def alert_lines($source):
   if type != "array" then error("expected a JSON array of Auth0 log events") else . end
   | .[]
   | trim_entry
-  | valid_log_id as $id
+  | checkpoint_id as $id
   | (if $id != null then "ok \($id)" else "noid -" end) + " " + (to_alert($source) | tojson);

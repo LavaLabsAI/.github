@@ -1,237 +1,173 @@
 [
   {
-    "log_id": "L01",
+    "log_id": "90020261128000000001",
     "date": "2026-11-28T08:00:01.123Z",
     "type": "limit_wc",
     "description": "Too many failed login attempts from 203.0.113.7 for alice@example.com",
     "user_id": "auth0|5f7c8ec7c33c6c004bbafe82",
     "user_name": "alice@example.com",
-    "ip": "203.0.113.7",
+    "client_id": "AbCdEfGhIjKlMnOpQrStUvWxYz012345",
     "client_name": "Lava Labs Web",
+    "connection_id": "con_AbCdEfGhIjKlMnOp",
     "connection": "Username-Password-Authentication",
+    "ip": "8.8.8.8",
     "hostname": "tenant.us.auth0.com",
     "user_agent": "Mozilla/5.0",
     "details": { "request": { "ip": "203.0.113.7" } }
   },
   {
-    "log_id": "L02",
+    "log_id": "90020261128000000002",
     "date": "2026-11-28T08:00:02.000Z",
     "type": "limit_mu",
-    "description": "IP 2001:db8:85a3::8a2e:370:7334 was blocked",
-    "ip": "2001:db8:85a3::8a2e:370:7334"
+    "description": "IP 2606:4700::1111 was blocked",
+    "ip": "2606:4700::1111"
   },
   {
-    "log_id": "L03",
+    "log_id": "90020261128000000003",
     "date": "2026-11-28T08:00:03.000Z",
     "type": "limit_sul",
-    "description": "",
-    "user_id": "auth0|limit-sul-user"
+    "ip": "10.1.2.3"
   },
   {
-    "log_id": "L04",
+    "log_id": "90020261128000000004",
     "date": "2026-11-28T08:00:04.000Z",
     "type": "pwd_leak",
-    "description": "Someone behind the IP address 198.51.100.23 attempted to login with a leaked password",
+    "description": "Someone behind the IP address 127.0.0.1 attempted to login with a leaked password",
     "user_id": "samlp|corp|bob@example.org",
-    "user_name": "bob@example.org",
-    "ip": "198.51.100.23"
+    "ip": "127.0.0.1"
   },
   {
-    "log_id": "L05",
+    "log_id": "90020261128000000005",
     "date": "2026-11-28T08:00:05.000Z",
     "type": "signup_pwd_leak",
-    "description": "Someone behind the IP address 198.51.100.24 attempted to signup with a leaked password"
+    "user_id": "google-oauth2|109876543210987654321",
+    "ip": "169.254.1.1"
   },
   {
-    "log_id": "L06",
+    "log_id": "90020261128000000006",
     "date": "2026-11-28T08:00:06.000Z",
     "type": "reset_pwd_leak",
-    "description": "Someone behind the IP address 198.51.100.25 attempted to reset with a leaked password"
+    "user_id": "google-oauth2|3221225985",
+    "ip": "fe80::1"
   },
   {
-    "log_id": "L07",
+    "log_id": "90020261128000000007",
     "date": "2026-11-28T08:00:07.000Z",
     "type": "fapi",
-    "description": "Failed API operation from ::ffff:192.0.2.44",
-    "details": { "request": { "path": "/api/v2/clients" } }
+    "description": "Failed API operation",
+    "ip": "203.0.113.5",
+    "details": { "request": { "method": "patch", "path": "/api/v2/clients" }, "response": { "statusCode": 403 } }
   },
   {
-    "log_id": "L08",
+    "log_id": "90020261128000000008",
     "date": "2026-11-28T08:00:08.000Z",
     "type": "sapi",
-    "description": "Update a client",
-    "client_name": "All Applications"
+    "client_name": "All Applications",
+    "details": { "request": { "method": "patch" }, "response": { "statusCode": 200 } }
   },
   {
-    "log_id": "L09",
+    "log_id": "90020261128000000009",
     "date": "2026-11-28T08:00:09.000Z",
-    "type": "gd_tenant_update",
-    "description": "Multi-factor tenant settings updated",
-    "ip": "192.0.2.10"
+    "type": "gd_tenant_update"
   },
   {
-    "log_id": "L10",
+    "log_id": "90020261128000000010",
     "date": "2026-11-28T08:00:10.000Z",
     "type": "fp",
-    "description": "Wrong email or password.",
     "client_name": "All Applications",
-    "user_id": "auth0|admin-1",
-    "ip": "192.0.2.11"
+    "user_id": "auth0|5f7c8ec7c33c6c004bbafe83"
   },
   {
-    "log_id": "L11",
+    "log_id": "90020261128000000011",
     "date": "2026-11-28T08:00:11.000Z",
     "type": "fs",
-    "description": "Signup failed for carol@example.com",
     "connection": "https://manage.auth0.com/"
   },
   {
-    "log_id": "L12",
+    "log_id": "90020261128000000012",
     "date": "2026-11-28T08:00:12.000Z",
     "type": "f",
-    "description": "Login failed",
     "client_name": "Auth0 Dashboard"
   },
   {
-    "log_id": "L13",
+    "log_id": "90020261128000000013",
     "date": "2026-11-28T08:00:13.000Z",
     "type": "fu",
-    "description": "Wrong email or password.",
     "client_name": "manage.auth0.com"
   },
   {
-    "log_id": "L14",
+    "log_id": "90020261128000000014",
     "date": "2026-11-28T08:00:14.000Z",
     "type": "fp",
-    "description": "Wrong email or password.",
     "client_name": "Lava Labs Web"
   },
   {
-    "log_id": "L15",
+    "log_id": "90020261128000000015",
     "date": "2026-11-28T08:00:15.000Z",
-    "type": "f",
-    "description": "Login failed",
-    "client_name": "Dashboarding Co"
+    "type": "fp",
+    "client_name": "Dev Dashboard"
   },
   {
-    "log_id": "L16",
+    "log_id": "90020261128000000016",
     "date": "2026-11-28T08:00:16.000Z",
     "type": "s",
-    "description": "Successful login",
     "client_name": "All Applications"
   },
   {
-    "log_id": "L17",
+    "log_id": "90020261128000000017",
     "date": "2026-11-28T08:00:17.000Z",
-    "type": "mgmt_api_read",
-    "description": "Get client secret"
+    "type": "mgmt_api_read"
   },
   {
-    "log_id": "L18",
+    "log_id": "90020261128000000018",
     "date": "2026-11-28T08:00:18.000Z",
-    "type": "limit_wc",
-    "description": "LONG_DESCRIPTION_PLACEHOLDER"
-  },
-  {
-    "log_id": "L19",
-    "date": "not-a-date",
-    "type": "pwd_leak",
-    "description": "Leak seen from 2001:0db8:0000:0000:0000:ff00:0042:8329 and ::1 at 12:30:45 via MAC aa:bb:cc:dd:ee:ff"
-  },
-  {
-    "log_id": "L20",
-    "date": "2026-11-28T08:00:20.000Z",
     "type": "sapi",
-    "description": "Update a client",
-    "details": { "response": { "statusCode": 500 } }
+    "details": { "request": { "method": "DELETE" }, "response": { "statusCode": "500" } }
+  },
+  {
+    "log_id": "90020261128000000019",
+    "date": "not-a-date",
+    "type": "limit_wc"
+  },
+  {
+    "date": "2026-11-28T08:00:20.000Z",
+    "type": "limit_wc"
   },
   {
     "log_id": "L21",
     "date": "2026-11-28T08:00:21.000Z",
-    "type": "sapi",
-    "description": "Delete a connection",
-    "details": { "response": { "statusCode": 204 } }
+    "type": "limit_wc"
   },
   {
-    "log_id": "L22",
+    "log_id": "90020261128000000022",
     "date": "2026-11-28T08:00:22.000Z",
     "type": "fapi",
-    "description": "\"john doe\"@example.com from IP:2001:db8::1 sent Authorization: Bearer JWT_PLACEHOLDER to /cb?access_token=abc123&x=1"
+    "details": { "request": { "method": "TRACE" }, "response": { "statusCode": "700" } }
   },
   {
-    "log_id": "L23",
+    "log_id": "90020261128000000023",
     "date": "2026-11-28T08:00:23.000Z",
-    "type": "fp",
-    "description": "Wrong email or password.",
-    "client_name": "Dev Dashboard"
+    "type": "limit_wc",
+    "user_id": 12345,
+    "client_id": "short",
+    "connection_id": "con_short",
+    "ip": "not-an-ip"
   },
   {
+    "log_id": "90020261128000000024",
     "date": "2026-11-28T08:00:24.000Z",
     "type": "limit_wc",
-    "description": "No log_id on this one"
+    "user_id": "github|1234567",
+    "ip": "::ffff:192.168.1.1"
   },
   {
-    "log_id": "L25",
+    "log_id": "90020261128000000025",
     "date": "2026-11-28T08:00:25.000Z",
-    "type": "fapi",
-    "description": "Rejected password: \"SYNTHETIC FIRST SECOND\" body {\"client_secret\":\"SYNTHETIC,TAIL\"}"
+    "type": "fapi"
   },
   {
-    "log_id": "L26",
-    "date": "2026-11-28T08:00:26.000Z",
-    "type": "limit_wc",
-    "description": "\"sample\\\"local\"@example.com from 2001%3Adb8%3A%3A1 and user%40example.com and userBACKSLASHu0040example.com via 192%2E0%2E2%2E77",
-    "user_id": "samlp|corp|carolBACKSLASHu0040example.com"
-  },
-  {
-    "log_id": "L27",
-    "date": "2026-11-28T08:00:27.000Z",
-    "type": "pwd_leak",
-    "description": "Blocked google-oauth2|109876543210 and auth0|5f7c8ec7c33c6c004bbafe99 from 203.0.113.5"
-  },
-  {
-    "log_id": "L28",
-    "date": "2026-11-28T08:00:28.000Z",
-    "type": "fapi",
-    "description": "Rejected password: SYNTHETIC FIRST SECOND"
-  },
-  {
-    "log_id": "L29",
-    "date": "2026-11-28T08:00:29.000Z",
-    "type": "fapi",
-    "description": "Login with password=SYNTHETIC,TAIL"
-  },
-  {
-    "log_id": "L30",
-    "date": "2026-11-28T08:00:30.000Z",
-    "type": "limit_wc",
-    "description": "Blocked B64IP_PLACEHOLDER",
-    "client_name": "B64EMAIL_PLACEHOLDER",
-    "connection": "JWTMIN_PLACEHOLDER"
-  },
-  {
-    "log_id": "L31",
-    "date": "2026-11-28T08:00:31.000Z",
-    "type": "limit_wc",
-    "description": "Fullwidth case",
-    "user_id": "samlp|corp|sampleFULLWIDTH_ATexample.com"
-  },
-  {
-    "log_id": "L32",
-    "date": "2026-11-28T08:00:32.000Z",
-    "type": "limit_wc",
-    "description": "Non-string fields",
-    "user_id": { "id": "auth0|nested" },
-    "client_name": 12345,
-    "connection": ["a", "b"]
-  },
-  {
-    "log_id": "L33",
-    "date": "2026-11-28T08:00:33.000Z",
-    "type": "limit_wc",
-    "description": "Login token: SYNTHETIC\r\nSYNTHETIC-TAIL more",
-    "client_name": "Web\nsession: SYNTHETIC\nSYNTHETIC-TAIL",
-    "connection": "ConnLINESEPpassword: SYNTHETICLINESEPSYNTHETIC-TAIL",
-    "user_id": "samlp|corp|SYNTHETIC"
+    "log_id": "90020261128000000026",
+    "date": "2026-02-30T00:00:00Z",
+    "type": "limit_wc"
   }
 ]

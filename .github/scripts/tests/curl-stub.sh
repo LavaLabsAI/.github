@@ -3,7 +3,7 @@
 # The tests copy it to <tmp>/bin/curl, put that directory first on PATH, and
 # refuse to run unless `curl` resolves to it.
 #
-# Answers the fake Auth0 tenant (tenant.example.test) and PagerDuty from files
+# Answers the fake Auth0 tenant (tenant.auth0.test) and PagerDuty from files
 # in $STUB_STATE. Every other URL is refused like a closed port: HTTP code 000
 # and exit 7. Each call's argv and URL are appended to $STUB_STATE/argv.log
 # and $STUB_STATE/requests.log.
@@ -29,16 +29,16 @@ printf '%s\n' "$url" >>"$state/requests.log"
 code=200
 body='[]'
 case "$url" in
-  https://tenant.example.test/oauth/token)
+  https://tenant.auth0.test/oauth/token)
     printf '%s' "$stdin" >"$state/token-request.json"
     code="$(cat "$state/token-status" 2>/dev/null || echo 200)"
     body="$(cat "$state/token-response.json" 2>/dev/null)"
     ;;
-  https://tenant.example.test/api/v2/logs\?sort=*)
+  https://tenant.auth0.test/api/v2/logs\?sort=*)
     printf '%s' "$stdin" >>"$state/auth-config.txt"
-    body='[{"log_id":"L00"}]'
+    body="[{\"log_id\":\"$(printf '90020261128%045d' 0)\"}]"
     ;;
-  https://tenant.example.test/api/v2/logs\?from=*)
+  https://tenant.auth0.test/api/v2/logs\?from=*)
     printf '%s' "$stdin" >>"$state/auth-config.txt"
     from="${url#*from=}"
     from="${from%%&*}"

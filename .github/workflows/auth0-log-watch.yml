@@ -3,7 +3,8 @@
 # Every 10 minutes, reads new Auth0 tenant logs and sends PagerDuty Events API
 # v2 triggers for brute-force blocks, breached passwords, failed Management API
 # operations, MFA tenant setting changes and failed Dashboard logins/signups.
-# Matching and redaction: .github/scripts/auth0-log-filter.jq
+# Alerts carry structured, validated fields only, with no free text from the
+# log (see .github/scripts/README.md): .github/scripts/auth0-log-filter.jq
 # Paging and checkpointing: .github/scripts/auth0-log-watch.sh
 #
 # Secrets (if any is missing the run logs a notice and succeeds):

@@ -7,7 +7,7 @@
 # Scripts run under "$BASH", the same bash that runs this test. Checks paging,
 # the checkpoint (first run, advance, hold on alert failure, resume), the
 # scope rule, error handling, the time budget, the alert schema as sent to
-# PagerDuty, that planted hostile values never reach PagerDuty or the log, and
+# Grafana IRM, that planted hostile values never reach Grafana IRM or the log, and
 # that no secret ever appears in curl's argv or the log.
 #
 # Run: bash .github/scripts/tests/test-auth0-log-watch.sh   (bash 3.2+, jq)
@@ -55,7 +55,11 @@ expect() { # <name> <command...>
 }
 
 readonly CLIENT_SECRET="test-client-secret-value-9f8e"
-readonly ROUTING_KEY="test-routing-key-value-7d6c"
+# The webhook URL is a secret: its path carries a token. The tests check that
+# neither the URL nor the token ever reaches curl's argv, the log or the body.
+readonly IRM_TOKEN="test-webhook-token-7d6c"
+readonly IRM_URL="https://irm.grafana.test/integrations/v1/formatted_webhook/$IRM_TOKEN/"
+readonly ROUTING_PLACEHOLDER="grafana-irm"
 # JWT-shaped test token whose payload is {"scope":"read:logs"}, built at
 # runtime so no token-like literal sits in the repo (secret scanners flag it).
 jwt_payload="$(printf '%s' '{"scope":"read:logs"}' | base64 | tr -d '=\n' | tr '/+' '_-')"
@@ -65,7 +69,7 @@ readonly TOKEN="hdr.${jwt_payload}.sig-5b4a"
 lid() { printf '90020261128%045d' "$1"; }
 
 # log <id> <type> [description] -> one log event, with free text and an IP
-# that must never reach PagerDuty.
+# that must never reach Grafana IRM.
 log() { jq -n -c --arg id "$1" --arg t "$2" --arg d "${3:-}" \
   '{log_id: $id, type: $t, date: "2026-11-28T08:00:00.000Z", description: $d,
     ip: "203.0.113.9", user_name: "eve@example.com", user_id: "auth0|5f7c8ec7c33c6c004bbafe82"}'; }
@@ -109,7 +113,7 @@ run_watch() {
   out="$(env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS \
     PATH="$stub_dir:$PATH" STUB_STATE="$case_dir/stub" \
     AUTH0_DOMAIN=tenant.auth0.test AUTH0_LOGWATCH_CLIENT_ID=test-client-id \
-    AUTH0_LOGWATCH_CLIENT_SECRET="$CLIENT_SECRET" PD_KEY_AUTH0="$ROUTING_KEY" \
+    AUTH0_LOGWATCH_CLIENT_SECRET="$CLIENT_SECRET" GRAFANA_IRM_AUTH0_URL="$IRM_URL" \
     AUTH0_LOGWATCH_STATE_DIR="$case_dir/state" GITHUB_OUTPUT="$case_dir/output.txt" \
     "$@" "$BASH" "$watch" 2>&1 </dev/null)"
   rc=$?
@@ -125,7 +129,7 @@ run_watch_limited() {
   env -u GITHUB_STEP_SUMMARY -u GITHUB_ACTIONS \
     PATH="$stub_dir:$PATH" STUB_STATE="$case_dir/stub" TMPDIR="$case_dir/tmpdir" \
     AUTH0_DOMAIN=tenant.auth0.test AUTH0_LOGWATCH_CLIENT_ID=test-client-id \
-    AUTH0_LOGWATCH_CLIENT_SECRET="$CLIENT_SECRET" PD_KEY_AUTH0="$ROUTING_KEY" \
+    AUTH0_LOGWATCH_CLIENT_SECRET="$CLIENT_SECRET" GRAFANA_IRM_AUTH0_URL="$IRM_URL" \
     AUTH0_LOGWATCH_STATE_DIR="$case_dir/state" GITHUB_OUTPUT="$case_dir/output.txt" \
     "$@" "$BASH" "$watch" >"$case_dir/out.txt" 2>&1 </dev/null &
   pid=$!
@@ -142,13 +146,13 @@ run_watch_limited() {
 checkpoint_is() { [ "$(cat "$case_dir/state/checkpoint" 2>/dev/null)" = "$1" ]; }
 changed_flag() { grep -q '^checkpoint_changed=true$' "$case_dir/output.txt"; }
 no_changed_flag() { ! grep -q checkpoint_changed "$case_dir/output.txt"; }
-pd_count_is() { [ "$(cat "$case_dir/stub/pd-count" 2>/dev/null || echo 0)" = "$1" ]; }
-# Every event the PagerDuty stub received, in order (pd-1.json, pd-2.json, ...).
+pd_count_is() { [ "$(cat "$case_dir/stub/irm-count" 2>/dev/null || echo 0)" = "$1" ]; }
+# Every event the Grafana IRM stub received, in order (irm-1.json, irm-2.json, ...).
 pd_events() {
   local i=1 n
-  n="$(cat "$case_dir/stub/pd-count" 2>/dev/null || echo 0)"
+  n="$(cat "$case_dir/stub/irm-count" 2>/dev/null || echo 0)"
   while [ "$i" -le "$n" ]; do
-    cat "$case_dir/stub/pd-$i.json" 2>/dev/null
+    cat "$case_dir/stub/irm-$i.json" 2>/dev/null
     echo
     i=$((i + 1))
   done
@@ -160,7 +164,7 @@ requests_match() { # <pattern> <expected count>
   [ "${n:-0}" = "$2" ]
 }
 pd_events_clean() { ! pd_events | grep -E -q '@|203\.0\.113|2001:db8|eve|Success Login|Leaked password'; }
-# Every event PagerDuty received matches the independent schema (with routing_key).
+# Every event Grafana IRM received matches the independent schema (with routing_key).
 pd_schema_ok() {
   [ "$(pd_events | jq -s -c -L "$tests_dir" 'include "alert-schema"; [.[] | alert_problems(true)[]] | unique')" = "[]" ]
 }
@@ -169,7 +173,7 @@ not_in_out() { ! printf '%s' "$out" | grep -F -q -- "$1"; }
 # No secret in curl argv or in the script's output.
 no_secret_leaks() {
   local s
-  for s in "$CLIENT_SECRET" "$ROUTING_KEY" "$TOKEN"; do
+  for s in "$CLIENT_SECRET" "$IRM_URL" "$IRM_TOKEN" "$TOKEN"; do
     if grep -F -q -- "$s" "$case_dir/stub/argv.log" 2>/dev/null || printf '%s' "$out" | grep -F -q -- "$s"; then
       return 1
     fi
@@ -201,23 +205,25 @@ expect "pages from=lid0 then from=lid100, take=100" \
 expect "three alerts, in log order" dedups_are "auth0-$(lid 10) auth0-$(lid 50) auth0-$(lid 102)"
 expect "checkpoint advanced to the last log" checkpoint_is "$(lid 103)"
 expect "sets checkpoint_changed=true" changed_flag
-expect "routing key added from the environment" \
-  [ "$(pd_events | jq -r -s 'map(.routing_key) | unique | join(",")')" = "$ROUTING_KEY" ]
-expect "every event sent to PagerDuty matches the schema (with routing_key)" pd_schema_ok
-expect "no free text, email or IP in any PagerDuty event" pd_events_clean
+expect "routing_key is the constant placeholder, never the webhook URL or its token" \
+  [ "$(pd_events | jq -r -s 'map(.routing_key) | unique | join(",")')" = "$ROUTING_PLACEHOLDER" ]
+expect "every alert was POSTed to the webhook URL from the secret, and only there" \
+  [ "$(grep -c -F -x -- "$IRM_URL" "$case_dir/stub/requests.log")" = "$(cat "$case_dir/stub/irm-count")" ]
+expect "every event sent to Grafana IRM matches the schema (with routing_key)" pd_schema_ok
+expect "no free text, email or IP in any Grafana IRM event" pd_events_clean
 expect "log line has log/page counts only (no alert count)" out_has 'Read 103 new log(s) over 2 page(s)\.$'
 expect "no secret in curl argv or output" no_secret_leaks
 
-echo "== PagerDuty failure holds the checkpoint, next run resumes"
+echo "== Grafana IRM failure holds the checkpoint, next run resumes"
 new_case failure
 set_checkpoint "$(lid 0)"
-run_watch STUB_PD_FAIL_DEDUP="auth0-$(lid 50)"
+run_watch STUB_IRM_FAIL_DEDUP="auth0-$(lid 50)"
 expect "exit 1" [ "$rc" -eq 1 ]
-expect "error names the failed alert, not its content" out_has '::error title=PagerDuty alert failed::HTTP 500'
+expect "error names the failed alert, not its content" out_has '::error title=Grafana IRM alert failed::HTTP 500'
 expect "lid10 sent once, lid50 tried twice (one retry)" dedups_are "auth0-$(lid 10) auth0-$(lid 50) auth0-$(lid 50)"
 expect "checkpoint stops just before the failed log (lid49)" checkpoint_is "$(lid 49)"
 expect "progress still saved (checkpoint_changed=true)" changed_flag
-rm -f "$case_dir"/stub/pd-*.json "$case_dir/stub/pd-count"
+rm -f "$case_dir"/stub/irm-*.json "$case_dir/stub/irm-count"
 : >"$case_dir/output.txt"
 run_watch
 expect "resume run: exit 0" [ "$rc" -eq 0 ]
@@ -307,7 +313,63 @@ run_watch AUTH0_LOGWATCH_RESET=1
 expect "reset -> re-baselines to the newest log" checkpoint_is "$(lid 0)"
 expect "reset -> no alerts" pd_count_is 0
 
-echo "== plant: hostile values in every field never reach PagerDuty or the log"
+echo "== Grafana IRM: HTTP 200 and 202 are success"
+for st in 200 202; do
+  new_case "ok$st"
+  set_checkpoint "$(lid 0)"
+  run_watch STUB_IRM_STATUS="$st"
+  expect "HTTP $st treated as success: exit 0" [ "$rc" -eq 0 ]
+  expect "HTTP $st: all three alerts sent once each, no retry" dedups_are "auth0-$(lid 10) auth0-$(lid 50) auth0-$(lid 102)"
+  expect "HTTP $st: checkpoint advanced to the last log" checkpoint_is "$(lid 103)"
+  expect "HTTP $st: no secret in curl argv or output" no_secret_leaks
+done
+new_case ok-default
+set_checkpoint "$(lid 0)"
+run_watch
+expect "default stub answer (HTTP 200, body Ok.) is success" [ "$rc" -eq 0 ]
+
+echo "== Grafana IRM: non-2xx is a failure"
+for st in 400 500; do
+  new_case "bad$st"
+  set_checkpoint "$(lid 0)"
+  run_watch STUB_IRM_STATUS="$st"
+  expect "HTTP $st: exit 1" [ "$rc" -eq 1 ]
+  expect "HTTP $st: error names the status, not the URL" out_has "::error title=Grafana IRM alert failed::HTTP $st"
+  expect "HTTP $st: checkpoint stays before the first alert (lid9)" checkpoint_is "$(lid 9)"
+  expect "HTTP $st: no secret in curl argv or output" no_secret_leaks
+done
+new_case retry400
+set_checkpoint "$(lid 0)"
+run_watch STUB_IRM_STATUS=400
+expect "HTTP 400 is not retried (one attempt)" pd_count_is 1
+new_case retry500
+set_checkpoint "$(lid 0)"
+run_watch STUB_IRM_STATUS=500
+expect "HTTP 500 is retried once (two attempts)" pd_count_is 2
+
+echo "== Grafana IRM: webhook URL must be https, and is never printed"
+for bad in "http://irm.grafana.test/hook" "ftp://irm.grafana.test/hook" "https://" 'https://irm.grafana.test/a"b' 'https://irm.grafana.test/a\b' "https://irm.grafana.test/a b"; do
+  new_case badurl
+  set_checkpoint "$(lid 0)"
+  run_watch GRAFANA_IRM_AUTH0_URL="$bad"
+  expect "rejected URL '$bad': exit 1" [ "$rc" -eq 1 ]
+  expect "rejected URL '$bad': error names the variable" out_has 'GRAFANA_IRM_AUTH0_URL must be an https URL'
+  expect "rejected URL '$bad': no request made" [ ! -s "$case_dir/stub/requests.log" ]
+  expect "rejected URL '$bad': URL not echoed" not_in_out "irm.grafana.test"
+done
+new_case missing
+run_watch GRAFANA_IRM_AUTH0_URL=
+expect "missing GRAFANA_IRM_AUTH0_URL -> notice and exit 0" [ "$rc" -eq 0 ]
+expect "missing GRAFANA_IRM_AUTH0_URL is named in the notice" out_has 'Missing secret(s): GRAFANA_IRM_AUTH0_URL\.'
+expect "missing GRAFANA_IRM_AUTH0_URL -> no request at all" [ ! -s "$case_dir/stub/requests.log" ]
+new_case mask
+set_checkpoint "$(lid 0)"
+run_watch GITHUB_ACTIONS=true
+expect "on Actions the webhook URL is masked with ::add-mask::" out_has "^::add-mask::$IRM_URL\$"
+expect "outside ::add-mask:: the URL appears nowhere in the log" \
+  [ "$(printf '%s\n' "$out" | grep -v '^::add-mask::' | grep -c -F -- "$IRM_TOKEN")" = "0" ]
+
+echo "== plant: hostile values in every field never reach Grafana IRM or the log"
 new_case plant
 set_checkpoint "$(lid 0)"
 "$BASH" "$tests_dir/plant-corpus.sh" >"$case_dir/corpus.json"
@@ -324,15 +386,15 @@ jq -c --arg base "$(lid 0 | cut -c1-40)" '. as $hs | [range(0; $hs | length) as 
 run_watch
 n_hostile="$(jq 'length' "$case_dir/corpus.json")"
 expect "plant: exit 0" [ "$rc" -eq 0 ]
-expect "plant: 4 alerts per hostile value reached PagerDuty" pd_count_is $((4 * n_hostile))
-expect "plant: every event sent to PagerDuty matches the schema" pd_schema_ok
+expect "plant: 4 alerts per hostile value reached Grafana IRM" pd_count_is $((4 * n_hostile))
+expect "plant: every event sent to Grafana IRM matches the schema" pd_schema_ok
 pd_events >"$case_dir/pd-all.json"
 printf '%s' "$out" >"$case_dir/out-all.txt"
 leaked="$(jq -n -c --rawfile pd "$case_dir/pd-all.json" --rawfile log "$case_dir/out-all.txt" --slurpfile corpus "$case_dir/corpus.json" \
   '($corpus[0] + ["PLNT", "plnt", "SYNTHETIC", "TAIL", "example", "@", "eyJh", "ewog", "eyB9", "%40",
     "3221225985", "203.0.113", "2001:db8", "Alice", "neil"])
    | map(select(. as $n | $n != "" and (($pd | contains($n)) or ($log | contains($n)))))')"
-expect "plant: no planted value or marker in any PagerDuty event or the Actions log" [ "$leaked" = "[]" ]
+expect "plant: no planted value or marker in any Grafana IRM event or the Actions log" [ "$leaked" = "[]" ]
 [ "$leaked" = "[]" ] || echo "      leaked: $leaked"
 
 echo "== huge entry cannot stall a page (R3 P2)"
@@ -349,7 +411,7 @@ expect "1 MiB entry + 2s budget: run finishes, exit 0" [ "$rc" -eq 0 ]
 expect "1 MiB entry + 2s budget: the normal entries are alerted too" dedups_are "auth0-$(lid 201) auth0-$(lid 202) auth0-$(lid 204)"
 expect "1 MiB entry + 2s budget: checkpoint moves past lid0 to the last log" checkpoint_is "$(lid 204)"
 expect "1 MiB entry: its fields are withheld and no description is sent" \
-  jq -e '.payload.custom_details | .user_id == "[withheld]" and .ip_class == "[withheld]" and (has("description") | not)' "$case_dir/stub/pd-1.json"
+  jq -e '.payload.custom_details | .user_id == "[withheld]" and .ip_class == "[withheld]" and (has("description") | not)' "$case_dir/stub/irm-1.json"
 
 echo "== a run killed mid-page keeps its progress (R3 P2)"
 new_case killed
@@ -360,10 +422,10 @@ set_checkpoint "$(lid 0)"
   log "$(lid 303)" pwd_leak "Leaked password"
   log "$(lid 304)" s
 } | jq -s -c . >"$case_dir/stub/pages/$(lid 0).json"
-run_watch_limited 4 STUB_PD_HANG_DEDUP="auth0-$(lid 303)" STUB_PD_HANG_SECONDS=8
-expect "the run was killed while PagerDuty hung on lid303" [ "$rc" -eq 143 ]
+run_watch_limited 4 STUB_IRM_HANG_DEDUP="auth0-$(lid 303)" STUB_IRM_HANG_SECONDS=8
+expect "the run was killed while Grafana IRM hung on lid303" [ "$rc" -eq 143 ]
 # shellcheck disable=SC2016 # $d is a jq variable, not a shell one
-expect "lid301 was alerted before the hang" jq -e --arg d "auth0-$(lid 301)" '.dedup_key == $d' "$case_dir/stub/pd-1.json"
+expect "lid301 was alerted before the hang" jq -e --arg d "auth0-$(lid 301)" '.dedup_key == $d' "$case_dir/stub/irm-1.json"
 expect "the checkpoint file already holds lid302 (past alerted lid301, before unsent lid303)" checkpoint_is "$(lid 302)"
 expect "checkpoint_changed=true was already written" changed_flag
 

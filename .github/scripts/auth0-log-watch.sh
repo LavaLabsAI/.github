@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Auth0 tenant log watch (LAV-258).
 #
-# Reads new Auth0 tenant logs since the saved checkpoint and sends a
-# PagerDuty Events API v2 trigger for each log that matches the rules in
+# Reads new Auth0 tenant logs since the saved checkpoint and sends an
+# Events API v2 JSON trigger to a Grafana Cloud IRM webhook for each log that matches the rules in
 # auth0-log-filter.jq (dedup_key auth0-<log_id>).
 #
 # Checkpoint: the log_id of the last log handled, in
@@ -13,18 +13,18 @@
 #   - Otherwise pages GET /api/v2/logs?from=<checkpoint>&take=100 until a page
 #     is empty or shorter than 100 logs, or the time budget runs out.
 #   - Moves the checkpoint one log at a time, and only past a log once its
-#     alert (if any) was accepted by PagerDuty. If an alert fails, the
+#     alert (if any) was accepted by Grafana IRM. If an alert fails, the
 #     checkpoint stays before that log so the next run retries it.
 #
 # Exit status:
 #   0  done, or skipped because a secret is missing (a notice is logged)
-#   1  an Auth0 or PagerDuty call failed, or the configuration is invalid
+#   1  an Auth0 or Grafana IRM call failed, or the configuration is invalid
 # Writes checkpoint_changed=true to $GITHUB_OUTPUT when the checkpoint moved
 # (also on a failed run that made progress), so the workflow saves it.
 #
 # Environment:
 #   AUTH0_DOMAIN, AUTH0_LOGWATCH_CLIENT_ID, AUTH0_LOGWATCH_CLIENT_SECRET
-#   PD_KEY_AUTH0                  PagerDuty Events API v2 routing key
+#   GRAFANA_IRM_AUTH0_URL         Grafana IRM integration webhook URL (a secret; https only)
 #   AUTH0_LOGWATCH_STATE_DIR      checkpoint directory (default .auth0-logwatch)
 #   AUTH0_LOGWATCH_TIME_BUDGET    seconds before no new request starts (default 150;
 #                                 the workflow also kills the script at 225 s)
@@ -33,13 +33,16 @@
 #
 # Privacy: this script logs log and page counts only (no alert counts, log
 # contents, emails, IPs, tokens or scope names; Actions logs are public). The
-# client secret, token and routing key reach curl and jq through stdin or the
-# environment, never the command line. AUTH0_DOMAIN is part of request URLs.
+# client secret, token and webhook URL reach curl and jq through stdin or the
+# environment, never the command line (the webhook URL goes in a curl config on
+# stdin, the alert body in a private temp file). routing_key in the sent event is
+# the constant IRM_ROUTING_KEY_PLACEHOLDER (Grafana IRM ignores it; it stays for
+# Events API v2 shape compatibility), never a secret. AUTH0_DOMAIN is part of request URLs.
 
 set -uo pipefail
 umask 077
 
-readonly PD_ENQUEUE_URL="https://events.pagerduty.com/v2/enqueue"
+readonly IRM_ROUTING_KEY_PLACEHOLDER="grafana-irm"
 readonly USER_AGENT="LavaLabs-auth0-log-watch/1.0 (+https://github.com/LavaLabsAI/.github)"
 readonly TAKE=100
 # Auth0 log ids are long decimal strings (the docs show 56 digits). The same
@@ -69,7 +72,7 @@ summary() {
 
 # --- Missing secrets: notice and exit 0 ---------------------------------------
 missing=""
-for name in AUTH0_DOMAIN AUTH0_LOGWATCH_CLIENT_ID AUTH0_LOGWATCH_CLIENT_SECRET PD_KEY_AUTH0; do
+for name in AUTH0_DOMAIN AUTH0_LOGWATCH_CLIENT_ID AUTH0_LOGWATCH_CLIENT_SECRET GRAFANA_IRM_AUTH0_URL; do
   if [ -z "${!name:-}" ]; then
     missing="$missing $name"
   fi
@@ -107,6 +110,24 @@ if ! [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
   exit 1
 fi
 
+# Only https webhook URLs, with nothing that could break out of a curl config
+# line (whitespace, control characters, double quote, backslash). The value is
+# never echoed.
+case "$GRAFANA_IRM_AUTH0_URL" in
+  https://?*) irm_url_shape=ok ;;
+  *) irm_url_shape=bad ;;
+esac
+case "$GRAFANA_IRM_AUTH0_URL" in
+  *[[:space:]\"\\]* | *[[:cntrl:]]*) irm_url_shape=bad ;;
+esac
+if [ "$irm_url_shape" != "ok" ]; then
+  echo "::error::GRAFANA_IRM_AUTH0_URL must be an https URL without spaces, quotes or backslashes (the value is not logged). No logs were read."
+  exit 1
+fi
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  echo "::add-mask::$GRAFANA_IRM_AUTH0_URL"
+fi
+
 # An explicit template, so TMPDIR is honoured on macOS too.
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/auth0-logwatch.XXXXXX")" || {
   echo "::error::mktemp failed"
@@ -114,13 +135,14 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/auth0-logwatch.XXXXXX")" || {
 }
 # shellcheck disable=SC2329 # called by the EXIT trap below
 cleanup() {
-  rm -f -- "$work_dir"/page.json "$work_dir"/lines.txt "$work_dir"/pd.json
+  rm -f -- "$work_dir"/page.json "$work_dir"/lines.txt "$work_dir"/irm.json "$work_dir"/irm-body.json
   rmdir -- "$work_dir" 2>/dev/null
 }
 trap cleanup EXIT
 page_file="$work_dir/page.json"
 lines_file="$work_dir/lines.txt"
-pd_resp="$work_dir/pd.json"
+irm_resp="$work_dir/irm.json"
+irm_body="$work_dir/irm-body.json"
 
 # The time budget starts here; budget_expired (lib/clock.sh) never fires
 # before time_budget real seconds have passed.
@@ -129,7 +151,7 @@ clock_start
 # Every HTTP call below is tried at most twice, 3 seconds apart, and only for
 # a network error, 429 or 5xx. curl's own --retry is not used because it obeys
 # Retry-After, which could stretch a run past the job timeout. Worst cases:
-# token 15+3+15 s, logs page 20+3+20 s, PagerDuty event 10+3+10 s.
+# token 15+3+15 s, logs page 20+3+20 s, Grafana IRM event 10+3+10 s.
 retryable() { # $1 = curl exit status, $2 = HTTP status
   [ "$1" -ne 0 ] || [ "$2" = "000" ] || [ "$2" = "429" ] || [[ "$2" =~ ^5[0-9][0-9]$ ]]
 }
@@ -269,22 +291,27 @@ if [ -z "$checkpoint" ]; then
 fi
 
 # --- Page through new logs -----------------------------------------------------
-# Sends one alert from the JSON in $1 (no routing key). 0 on HTTP 202.
-pd_send() {
-  local http rc pd_status attempt=1
+# Sends one alert from the JSON in $1 (no routing key). 0 on HTTP 200 or 202
+# (Grafana IRM answers 200 "Ok.").
+irm_send() {
+  local http rc irm_status attempt=1
   if ! printf '%s' "$1" | jq -e 'type == "object"' >/dev/null 2>&1; then
     echo "::error::Internal error: an alert was not a JSON object, so nothing was sent."
     return 1
   fi
+  if ! printf '%s' "$1" | jq -c --arg rk "$IRM_ROUTING_KEY_PLACEHOLDER" '. + {routing_key: $rk}' >"$irm_body"; then
+    echo "::error::Could not build the alert body, so nothing was sent."
+    return 1
+  fi
   while :; do
-    : >"$pd_resp"
-    http="$(printf '%s' "$1" | jq -c '. + {routing_key: $ENV.PD_KEY_AUTH0}' |
-      curl --silent --output "$pd_resp" --write-out '%{http_code}' \
-        --max-time 10 --connect-timeout 5 \
+    : >"$irm_resp"
+    http="$(printf 'url = "%s"\n' "$GRAFANA_IRM_AUTH0_URL" |
+      curl --silent --config - --output "$irm_resp" --write-out '%{http_code}' \
+        --max-time 10 --connect-timeout 5 --proto '=https' \
         --header 'Content-Type: application/json' --user-agent "$USER_AGENT" \
-        --data-binary @- "$PD_ENQUEUE_URL" 2>/dev/null)"
+        --data-binary @"$irm_body" 2>/dev/null)"
     rc=$?
-    if [ "$rc" -eq 0 ] && [ "$http" = "202" ]; then
+    if [ "$rc" -eq 0 ] && { [ "$http" = "200" ] || [ "$http" = "202" ]; }; then
       return 0
     fi
     if [ "$attempt" -ge 2 ] || ! retryable "$rc" "$http"; then
@@ -293,8 +320,8 @@ pd_send() {
     attempt=2
     sleep 3
   done
-  pd_status="$(jq -r '.status // empty' "$pd_resp" 2>/dev/null | tr -cd 'A-Za-z0-9 _-' | cut -c1-40)"
-  echo "::error title=PagerDuty alert failed::HTTP ${http:-none}, exit $rc${pd_status:+, status \"$pd_status\"}. The checkpoint stays before this log so the next run retries it."
+  irm_status="$(jq -r '.status // empty' "$irm_resp" 2>/dev/null | tr -cd 'A-Za-z0-9 _-' | cut -c1-40)"
+  echo "::error title=Grafana IRM alert failed::HTTP ${http:-none}, exit $rc${irm_status:+, status \"$irm_status\"}. The checkpoint stays before this log so the next run retries it."
   return 1
 }
 
@@ -393,7 +420,7 @@ while :; do
         failed=1
         break 2
       fi
-      if ! pd_send "$alert"; then
+      if ! irm_send "$alert"; then
         failed=1
         break 2
       fi

@@ -3,20 +3,33 @@
 # The tests copy it to <tmp>/bin/curl, put that directory first on PATH, and
 # refuse to run unless `curl` resolves to it.
 #
-# Answers the fake Auth0 tenant (tenant.auth0.test) and PagerDuty from files
-# in $STUB_STATE. Every other URL is refused like a closed port: HTTP code 000
-# and exit 7. Each call's argv and URL are appended to $STUB_STATE/argv.log
-# and $STUB_STATE/requests.log.
+# Answers the fake Auth0 tenant (tenant.auth0.test) and the fake Grafana IRM
+# webhook (irm.grafana.test) from files in $STUB_STATE. Every other URL is
+# refused like a closed port: HTTP code 000 and exit 7. Each call's argv and
+# URL are appended to $STUB_STATE/argv.log and $STUB_STATE/requests.log.
+#
+# The URL may be a positional argument or, with `--config -`, a
+# `url = "..."` line on stdin (how the scripts pass the secret webhook URL).
+# The request body is `--data-binary @-` (stdin) or `--data-binary @<file>`.
+#
+# Grafana IRM webhook behaviour (the request body is saved as irm-<n>.json,
+# the count in irm-count):
+#   default                      HTTP 200, body "Ok." (what Grafana IRM returns)
+#   STUB_IRM_STATUS=<code>       answer this HTTP code for every request
+#   STUB_IRM_FAIL_DEDUP=<key>    HTTP 500 for the event with this dedup_key
+#   STUB_IRM_HANG_DEDUP=<key>    sleep STUB_IRM_HANG_SECONDS (default 5) first
 set -u
 state="${STUB_STATE:?STUB_STATE must be set}"
 mkdir -p "$state"
 printf '%s\n' "$*" >>"$state/argv.log"
-out="" wout="" url=""
+out="" wout="" url="" data="" config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output) out="$2"; shift 2 ;;
     --write-out) wout="$2"; shift 2 ;;
-    --config | --data-binary | --max-time | --connect-timeout | --header | --user-agent | --proto) shift 2 ;;
+    --config) config="$2"; shift 2 ;;
+    --data-binary) data="$2"; shift 2 ;;
+    --max-time | --connect-timeout | --header | --user-agent | --proto) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
@@ -25,50 +38,68 @@ stdin=""
 if [ ! -t 0 ]; then
   stdin="$(cat)"
 fi
+# A url line in the stdin config wins over a positional URL.
+if [ "$config" = "-" ]; then
+  cfg_url="$(printf '%s\n' "$stdin" | sed -n 's/^url = "\(.*\)"$/\1/p' | head -n 1)"
+  [ -n "$cfg_url" ] && url="$cfg_url"
+fi
+body=""
+case "$data" in
+  @-) body="$stdin" ;;
+  @?*) body="$(cat "${data#@}" 2>/dev/null)" ;;
+esac
 printf '%s\n' "$url" >>"$state/requests.log"
 code=200
-body='[]'
+resp='[]'
 case "$url" in
   https://tenant.auth0.test/oauth/token)
-    printf '%s' "$stdin" >"$state/token-request.json"
+    printf '%s' "$body" >"$state/token-request.json"
     code="$(cat "$state/token-status" 2>/dev/null || echo 200)"
-    body="$(cat "$state/token-response.json" 2>/dev/null)"
+    resp="$(cat "$state/token-response.json" 2>/dev/null)"
     ;;
   https://tenant.auth0.test/api/v2/logs\?sort=*)
     printf '%s' "$stdin" >>"$state/auth-config.txt"
-    body="[{\"log_id\":\"$(printf '90020261128%045d' 0)\"}]"
+    resp="[{\"log_id\":\"$(printf '90020261128%045d' 0)\"}]"
     ;;
   https://tenant.auth0.test/api/v2/logs\?from=*)
     printf '%s' "$stdin" >>"$state/auth-config.txt"
     from="${url#*from=}"
     from="${from%%&*}"
     [ -f "$state/status-$from" ] && code="$(cat "$state/status-$from")"
-    [ -f "$state/pages/$from.json" ] && body="$(cat "$state/pages/$from.json")"
+    [ -f "$state/pages/$from.json" ] && resp="$(cat "$state/pages/$from.json")"
     ;;
-  https://events.pagerduty.com/v2/enqueue)
-    n=$(($(cat "$state/pd-count" 2>/dev/null || echo 0) + 1))
-    echo "$n" >"$state/pd-count"
-    printf '%s' "$stdin" >"$state/pd-$n.json"
-    dedup="$(printf '%s' "$stdin" | jq -r .dedup_key)"
-    # STUB_PD_HANG_DEDUP: hang on this alert, to test a run killed mid-page.
-    if [ -n "${STUB_PD_HANG_DEDUP:-}" ] && [ "$dedup" = "$STUB_PD_HANG_DEDUP" ]; then
-      sleep "${STUB_PD_HANG_SECONDS:-5}"
+  # Fake sites for the site-health tests: up.sites.test (200),
+  # redirect.sites.test (301, not followed), down.sites.test (503).
+  https://up.sites.test*) ;;
+  https://redirect.sites.test*) code=301 ;;
+  https://down.sites.test*) code=503 ;;
+  https://irm.grafana.test/*)
+    n=$(($(cat "$state/irm-count" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$state/irm-count"
+    printf '%s' "$body" >"$state/irm-$n.json"
+    dedup="$(printf '%s' "$body" | jq -r .dedup_key 2>/dev/null)"
+    # STUB_IRM_HANG_DEDUP: hang on this alert, to test a run killed mid-page.
+    if [ -n "${STUB_IRM_HANG_DEDUP:-}" ] && [ "$dedup" = "$STUB_IRM_HANG_DEDUP" ]; then
+      sleep "${STUB_IRM_HANG_SECONDS:-5}"
     fi
-    if [ "$dedup" = "${STUB_PD_FAIL_DEDUP:-}" ]; then
+    if [ -n "${STUB_IRM_FAIL_DEDUP:-}" ] && [ "$dedup" = "$STUB_IRM_FAIL_DEDUP" ]; then
       code=500
-      body='{"status":"error"}'
+      resp='{"status":"error"}'
+    elif [ -n "${STUB_IRM_STATUS:-}" ]; then
+      code="$STUB_IRM_STATUS"
+      case "$code" in 2??) resp='Ok.' ;; *) resp='{"status":"error"}' ;; esac
     else
-      code=202
-      body='{"status":"success","message":"Event processed"}'
+      code=200
+      resp='Ok.'
     fi
     ;;
   *)
     # Refused, like a closed port (curl exit 7, no HTTP status).
     code=000
-    body=""
+    resp=""
     ;;
 esac
-if [ -n "$out" ]; then printf '%s' "$body" >"$out"; else printf '%s' "$body"; fi
+if [ -n "$out" ]; then printf '%s' "$resp" >"$out"; else printf '%s' "$resp"; fi
 case "$wout" in
   '\n%{http_code}') printf '\n%s' "$code" ;;
   '%{http_code}') printf '%s' "$code" ;;

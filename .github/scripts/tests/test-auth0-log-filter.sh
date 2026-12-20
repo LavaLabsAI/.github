@@ -382,9 +382,9 @@ requests_are() { # <state dir> <expected requests, each followed by a space>
 }
 
 echo "== auth0-log-watch.sh: no-network paths"
-run_script "$tmp/s1" -u AUTH0_DOMAIN -u AUTH0_LOGWATCH_CLIENT_ID -u AUTH0_LOGWATCH_CLIENT_SECRET -u PD_KEY_AUTH0 \
+run_script "$tmp/s1" -u AUTH0_DOMAIN -u AUTH0_LOGWATCH_CLIENT_ID -u AUTH0_LOGWATCH_CLIENT_SECRET -u GRAFANA_IRM_AUTH0_URL \
   -u GITHUB_OUTPUT "$BASH" "$scripts_dir/auth0-log-watch.sh"
-if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '^::notice title=Auth0 log watch skipped::Missing secret(s): AUTH0_DOMAIN AUTH0_LOGWATCH_CLIENT_ID AUTH0_LOGWATCH_CLIENT_SECRET PD_KEY_AUTH0\.'; then
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '^::notice title=Auth0 log watch skipped::Missing secret(s): AUTH0_DOMAIN AUTH0_LOGWATCH_CLIENT_ID AUTH0_LOGWATCH_CLIENT_SECRET GRAFANA_IRM_AUTH0_URL\.'; then
   ok "all secrets missing -> notice, exit 0"
 else
   not_ok "all secrets missing -> notice, exit 0 (rc=$rc)"
@@ -392,18 +392,18 @@ fi
 if requests_are "$tmp/s1" ""; then ok "all secrets missing -> no curl call"; else not_ok "all secrets missing -> no curl call"; fi
 
 run_script "$tmp/s2" AUTH0_DOMAIN=tenant.example.com AUTH0_LOGWATCH_CLIENT_ID=placeholder \
-  AUTH0_LOGWATCH_CLIENT_SECRET=placeholder PD_KEY_AUTH0= GITHUB_OUTPUT="$tmp/output.txt" \
+  AUTH0_LOGWATCH_CLIENT_SECRET=placeholder GRAFANA_IRM_AUTH0_URL= GITHUB_OUTPUT="$tmp/output.txt" \
   "$BASH" "$scripts_dir/auth0-log-watch.sh"
-if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'Missing secret(s): PD_KEY_AUTH0\.' && ! grep -q checkpoint_changed "$tmp/output.txt" 2>/dev/null; then
-  ok "only PD_KEY_AUTH0 empty -> notice, exit 0, checkpoint untouched"
+if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'Missing secret(s): GRAFANA_IRM_AUTH0_URL\.' && ! grep -q checkpoint_changed "$tmp/output.txt" 2>/dev/null; then
+  ok "only GRAFANA_IRM_AUTH0_URL empty -> notice, exit 0, checkpoint untouched"
 else
-  not_ok "only PD_KEY_AUTH0 empty -> notice, exit 0, checkpoint untouched (rc=$rc)"
+  not_ok "only GRAFANA_IRM_AUTH0_URL empty -> notice, exit 0, checkpoint untouched (rc=$rc)"
 fi
 if printf '%s' "$out" | grep -q placeholder; then not_ok "secret values never printed"; else ok "secret values never printed"; fi
-if requests_are "$tmp/s2" ""; then ok "PD_KEY_AUTH0 empty -> no curl call"; else not_ok "PD_KEY_AUTH0 empty -> no curl call"; fi
+if requests_are "$tmp/s2" ""; then ok "GRAFANA_IRM_AUTH0_URL empty -> no curl call"; else not_ok "GRAFANA_IRM_AUTH0_URL empty -> no curl call"; fi
 
 run_script "$tmp/s3" -u GITHUB_OUTPUT AUTH0_DOMAIN='bad domain/with path' \
-  AUTH0_LOGWATCH_CLIENT_ID=placeholder AUTH0_LOGWATCH_CLIENT_SECRET=placeholder PD_KEY_AUTH0=placeholder \
+  AUTH0_LOGWATCH_CLIENT_ID=placeholder AUTH0_LOGWATCH_CLIENT_SECRET=placeholder GRAFANA_IRM_AUTH0_URL=placeholder \
   "$BASH" "$scripts_dir/auth0-log-watch.sh"
 if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'AUTH0_DOMAIN must be a bare host name'; then
   ok "malformed AUTH0_DOMAIN -> error, exit 1"
@@ -413,11 +413,11 @@ fi
 if requests_are "$tmp/s3" ""; then ok "malformed AUTH0_DOMAIN -> no curl call"; else not_ok "malformed AUTH0_DOMAIN -> no curl call"; fi
 
 # ---------------------------------------------------------------------------
-echo "== site-health.sh: refused connection (stub), no routing keys"
-run_script "$tmp/s4" -u PD_KEY_LAVALABS_SITE -u PD_KEY_DEV_DASHBOARD -u PD_KEY_T2DO \
+echo "== site-health.sh: refused connection (stub), no webhook URL"
+run_script "$tmp/s4" -u GRAFANA_IRM_SITE_HEALTH_URL \
   SITE_HEALTH_RETRY_DELAY=0 "$BASH" "$scripts_dir/site-health.sh" closed=http://127.0.0.1:9
 if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q '::error title=Site down::closed (http://127.0.0.1:9) is down: connection failed (curl exit 7)' \
-  && printf '%s' "$out" | grep -q '::notice title=PagerDuty alert skipped::closed has no PagerDuty routing key'; then
+  && printf '%s' "$out" | grep -q '::notice title=Grafana IRM alerts skipped::GRAFANA_IRM_SITE_HEALTH_URL is empty or unset'; then
   ok "down site -> error, skip-alert notice, exit 1"
 else
   not_ok "down site -> error, skip-alert notice, exit 1 (rc=$rc)"
@@ -428,21 +428,21 @@ else
   not_ok "site check went to the stub only: first try + one retry, nothing else"
 fi
 
-run_script "$tmp/s5" -u PD_KEY_LAVALABS_SITE -u PD_KEY_DEV_DASHBOARD -u PD_KEY_T2DO \
+run_script "$tmp/s5" -u GRAFANA_IRM_SITE_HEALTH_URL \
   SITE_HEALTH_RETRY_DELAY=0 SITE_HEALTH_DRY_RUN=1 "$BASH" "$scripts_dir/site-health.sh" lavalabs=http://127.0.0.1:9
 event="$(printf '%s\n' "$out" | sed -n '/^DRY RUN/{n;p;}')"
 if [ "$rc" -eq 1 ] && printf '%s' "$event" | jq -e '
-    .routing_key == "[redacted]" and .event_action == "trigger" and .dedup_key == "site-down-lavalabs"
+    .routing_key == "grafana-irm" and .event_action == "trigger" and .dedup_key == "site-down-lavalabs"
     and .payload.severity == "critical" and .payload.source == "http://127.0.0.1:9"
     and .payload.summary == "lavalabs (http://127.0.0.1:9) is down: connection failed (curl exit 7)"' >/dev/null 2>&1; then
-  ok "dry run prints the trigger event with the routing key redacted"
+  ok "dry run prints the trigger event with the placeholder routing key"
 else
-  not_ok "dry run prints the trigger event with the routing key redacted (rc=$rc)"
+  not_ok "dry run prints the trigger event with the placeholder routing key (rc=$rc)"
 fi
 if requests_are "$tmp/s5" "http://127.0.0.1:9 http://127.0.0.1:9 "; then
-  ok "dry run sent nothing to PagerDuty (stub saw only the site checks)"
+  ok "dry run sent nothing to Grafana IRM (stub saw only the site checks)"
 else
-  not_ok "dry run sent nothing to PagerDuty (stub saw only the site checks)"
+  not_ok "dry run sent nothing to Grafana IRM (stub saw only the site checks)"
 fi
 
 echo

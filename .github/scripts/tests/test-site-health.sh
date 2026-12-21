@@ -235,7 +235,7 @@ expect "exit 0" [ "$rc" -eq 0 ]
 expect "zero IRM requests" [ "$(irm_requests)" = "0" ]
 expect "no event sent" irm_count_is 0
 expect_sh "state not rewritten (nothing changed)" '! [ -e "$cur_state/down" ]'
-expect "no state_changed output" bash -c '! state_changed_output' 
+expect_sh "no state_changed output" '! state_changed_output'
 expect "job summary says no change" grep -q 'no change' "$case_dir/summary.md"
 expect "log says all up" out_has 'All 2 site(s) up\.'
 run_case healthy2 SEED="" -- "$UP"

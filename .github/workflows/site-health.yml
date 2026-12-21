@@ -1,12 +1,12 @@
 # Site-down health check (LAV-258).
 #
-# Every 5 minutes, checks the public sites and sends PagerDuty Events API v2
-# events: trigger when a site is down, resolve when it is up. The job fails
-# when any site is down, after all alerts are sent.
+# Every 5 minutes, checks the public sites and sends Events API v2 JSON
+# events to a Grafana Cloud IRM webhook: trigger when a site is down, resolve when
+# it is up. The job fails when any site is down, after all alerts are sent.
 #
 # Logic lives in .github/scripts/site-health.sh so it can be run locally.
-# Secrets (optional; a missing one only skips alerts for that site):
-#   PD_KEY_LAVALABS_SITE, PD_KEY_DEV_DASHBOARD, PD_KEY_T2DO
+# Secret (optional; if missing, alerts are skipped with a notice):
+#   GRAFANA_IRM_SITE_HEALTH_URL  one Grafana IRM webhook URL for all sites
 
 name: Site health
 
@@ -36,9 +36,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check sites and notify PagerDuty
+      - name: Check sites and notify Grafana IRM
         env:
-          PD_KEY_LAVALABS_SITE: ${{ secrets.PD_KEY_LAVALABS_SITE }}
-          PD_KEY_DEV_DASHBOARD: ${{ secrets.PD_KEY_DEV_DASHBOARD }}
-          PD_KEY_T2DO: ${{ secrets.PD_KEY_T2DO }}
+          GRAFANA_IRM_SITE_HEALTH_URL: ${{ secrets.GRAFANA_IRM_SITE_HEALTH_URL }}
         run: bash .github/scripts/site-health.sh

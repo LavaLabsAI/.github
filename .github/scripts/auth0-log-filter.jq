@@ -1,7 +1,7 @@
-# Auth0 log -> PagerDuty event for auth0-log-watch.sh (LAV-258).
+# Auth0 log -> alert event for auth0-log-watch.sh (LAV-258).
 #
 # STRUCTURED FIELDS ONLY (decision: Kadeem, 2026-11-28). No free text from an
-# Auth0 log ever reaches PagerDuty: no description, client or connection name,
+# Auth0 log ever reaches the alert: no description, client or connection name,
 # user agent, request/response details or unknown keys. Every alert is BUILT
 # FROM SCRATCH with explicit object constructors (see to_alert). Each value is
 # either a constant from a fixed table, or the output of a validator below
@@ -20,7 +20,7 @@
 #
 # alert_lines takes one page from GET /api/v2/logs (a JSON array) and prints
 # one line per log, in input order:
-#   ok <log_id> <PagerDuty Events API v2 trigger event as JSON, or null>
+#   ok <log_id> <Events API v2 trigger event as JSON, or null>
 #   noid - <event or null>      (log without a valid log_id)
 # The event has no routing_key; the caller adds it from the environment.
 
@@ -260,7 +260,7 @@ def classify:
     else $k
     end;
 
-# --- PagerDuty event, built from scratch --------------------------------------------
+# --- Alert event, built from scratch --------------------------------------------
 
 def lookup_hint: "Open Auth0 Dashboard > Monitoring > Logs and search for this log_id";
 

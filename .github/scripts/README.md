@@ -5,15 +5,43 @@ locally on macOS `/bin/bash` 3.2 and on the Actions runner's bash 5.
 
 | Script | Workflow | What it does |
 | --- | --- | --- |
-| `site-health.sh` | `site-health.yml` (every 5 min) | Checks the public sites. Sends PagerDuty `trigger` when a site is down and `resolve` when it is up. |
-| `auth0-log-watch.sh` | `auth0-log-watch.yml` (every 10 min) | Reads new Auth0 tenant logs from a checkpoint and sends PagerDuty `trigger` events for security-relevant logs. |
-| `auth0-log-filter.jq` | (used by the watcher) | Decides which logs page, and builds each PagerDuty event from validated structured fields only. |
+| `site-health.sh` | `site-health.yml` (every 5 min) | Checks the public sites. Sends a Grafana IRM `trigger` when a site is down and `resolve` when it is up. |
+| `auth0-log-watch.sh` | `auth0-log-watch.yml` (every 10 min) | Reads new Auth0 tenant logs from a checkpoint and sends Grafana IRM `trigger` events for security-relevant logs. |
+| `auth0-log-filter.jq` | (used by the watcher) | Decides which logs page, and builds each alert event from validated structured fields only. |
 | `lib/clock.sh` | (used by the watcher) | Time-budget clock that never fires early on bash 3.2. |
+
+## Alert delivery: Grafana Cloud IRM
+
+Both scripts POST Events API v2 JSON to a Grafana Cloud IRM integration
+webhook. Grafana IRM accepts that shape directly and ignores `routing_key`.
+
+| Workflow | Repo secret (the webhook URL) |
+| --- | --- |
+| `site-health.yml` | `GRAFANA_IRM_SITE_HEALTH_URL`, one webhook for every site |
+| `auth0-log-watch.yml` | `GRAFANA_IRM_AUTH0_URL` |
+
+- **Missing secret:** `site-health.sh` logs a notice and skips alerts (the
+  site check and the job's exit status are unchanged). `auth0-log-watch.sh`
+  logs a notice and succeeds without reading logs.
+- **https only:** a URL that is not `https://`, or that contains whitespace, a
+  control character, a double quote or a backslash, is refused. `site-health.sh`
+  warns and skips alerts; `auth0-log-watch.sh` fails the run before reading logs.
+- **The URL is a secret.** It is masked in Actions logs with `::add-mask::`,
+  never printed, and never on a command line: curl reads it from a config on
+  stdin (`--config -`), so it is not visible in `ps`. The event body is written to
+  a private (`umask 077`) temp file and sent with `--data-binary @file`.
+- **`routing_key`** stays in the payload for Events API v2 shape
+  compatibility, but is the constant `grafana-irm`. It is not a secret and does
+  not depend on any secret.
+- **Success is HTTP 200 or 202** (Grafana IRM answers 200 `Ok.`). A network
+  error, 429 or 5xx is retried once after 3 seconds; any other status fails.
+- The old `PD_KEY_*` secrets are no longer read. They can be deleted on GitHub
+  at any time.
 
 ## Decision record: Auth0 alerts carry structured fields only
 
 - **Decided by:** Kadeem, 2026-11-28.
-- **Decision:** no free text from an Auth0 log reaches PagerDuty. Alerts
+- **Decision:** no free text from an Auth0 log reaches the alerting service. Alerts
   contain only fields that are checked against a strict shape, or looked up
   in a fixed table.
 - **Replaces:** the earlier approach, which decoded and redacted free text
@@ -41,8 +69,8 @@ How alerts are built (`to_alert` in `auth0-log-filter.jq`):
 
 ## Alert shape
 
-Top level (PagerDuty Events API v2): `event_action`, `dedup_key`, `payload`
-and `client`. The watcher adds `routing_key` from the environment.
+Top level (Events API v2 JSON): `event_action`, `dedup_key`, `payload`
+and `client`. The watcher adds `routing_key`, the constant placeholder `grafana-irm`.
 
 | Field | Value |
 | --- | --- |
@@ -124,7 +152,7 @@ These fields are no longer sent at all:
 
 Each of them is free text an attacker can influence through a login form,
 a user agent or an API request. Free text cannot be redacted reliably, and
-PagerDuty sends alerts on to SMS, push, email and chat.
+the alerting service sends alerts on to SMS, push, email and chat.
 
 ## How responders look things up
 
@@ -156,10 +184,11 @@ Every alert carries `log_id` and a fixed `lookup` hint. Responders:
 
 ```sh
 bash .github/scripts/tests/test-auth0-log-filter.sh   # validators, alert schema, plant corpus, timing, no-network script paths
-bash .github/scripts/tests/test-auth0-log-watch.sh    # watcher: paging, checkpoint, errors, schema and plant via PagerDuty, kill mid-run, clock
+bash .github/scripts/tests/test-auth0-log-watch.sh    # watcher: paging, checkpoint, errors, schema and plant via Grafana IRM, HTTP 200/202 vs failures, kill mid-run, clock
+bash .github/scripts/tests/test-site-health.sh        # site check: trigger/resolve events, single webhook, skip, 200/202, failures, URL never printed
 ```
 
-- **No network:** both suites put `tests/curl-stub.sh` first on `PATH` as
+- **No network:** all suites put `tests/curl-stub.sh` first on `PATH` as
   `curl`, and refuse to run unless `curl` resolves to it.
 - **Independent schema:** `tests/alert-schema.jq` restates the allowed alert
   shape without reusing the filter's code.

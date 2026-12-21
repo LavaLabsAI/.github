@@ -4,36 +4,41 @@
 # 1. Checks every site with curl. HTTP 2xx/3xx counts as up. Redirects are not
 #    followed, so a 3xx is up as-is.
 # 2. Checks the sites that failed once more after SITE_HEALTH_RETRY_DELAY seconds.
-# 3. Sends one PagerDuty Events API v2 event per site:
+# 3. Sends one Events API v2 JSON event per site to a Grafana Cloud IRM
+#    (Alerting integration) webhook:
 #      down -> trigger, dedup_key site-down-<site>, severity critical
-#      up   -> resolve, same dedup_key (PagerDuty ignores it if nothing is open)
+#      up   -> resolve, same dedup_key (IRM ignores it if nothing is open)
 #
 # Exit status: 1 if any site is still down after the retry, otherwise 0.
-# A missing routing key or a failed PagerDuty request never changes the exit
-# status. It is logged as a notice or a warning.
+# A missing or invalid webhook URL or a failed Grafana IRM request never
+# changes the exit status. It is logged as a notice or a warning.
 #
 # Usage:
 #   .github/scripts/site-health.sh               check the built-in sites
 #   .github/scripts/site-health.sh id=url ...    check only these (local testing)
 #
 # Environment:
-#   PD_KEY_LAVALABS_SITE, PD_KEY_DEV_DASHBOARD, PD_KEY_T2DO
-#       PagerDuty Events API v2 routing keys for lavalabs, dev-dashboard and
-#       t2do. If one is empty or unset, alerts for that site are skipped with a
-#       notice. Any other site id has no key and is never alerted.
+#   GRAFANA_IRM_SITE_HEALTH_URL
+#       The Grafana IRM integration webhook URL (a secret) that receives the
+#       events for every site. If it is empty or unset, alerts are skipped with
+#       a notice. Only https URLs are used; anything else is skipped with a
+#       warning.
 #   SITE_HEALTH_RETRY_DELAY   seconds to wait before the retry (default 20)
 #   SITE_HEALTH_MAX_TIME      curl --max-time for each check, seconds (default 10)
-#   SITE_HEALTH_DRY_RUN=1     print each PagerDuty event (routing key redacted)
-#                             instead of sending it
+#   SITE_HEALTH_DRY_RUN=1     print each event instead of sending it (the
+#                             webhook URL is never printed)
 #
 # Bash 3.2 compatible (the macOS /bin/bash), so it can be run locally.
-# Secrets never go on a command line or into the log: the routing key reaches
-# jq only through its environment ($ENV) and curl reads the body from stdin.
+# The webhook URL never goes on a command line or into the log: curl reads it
+# from a config on stdin (`--config -`), so it is not visible in `ps`, and the
+# event body comes from a private temp file. The event's routing_key is the
+# constant IRM_ROUTING_KEY_PLACEHOLDER (Grafana IRM ignores it; it stays for
+# Events API v2 shape compatibility) and never holds a secret.
 
 set -uo pipefail
 umask 077
 
-readonly PD_ENQUEUE_URL="https://events.pagerduty.com/v2/enqueue"
+readonly IRM_ROUTING_KEY_PLACEHOLDER="grafana-irm"
 readonly USER_AGENT="LavaLabs-site-health/1.0 (+https://github.com/LavaLabsAI/.github)"
 
 retry_delay="${SITE_HEALTH_RETRY_DELAY:-20}"
@@ -81,16 +86,6 @@ else
   site_urls=(https://lavalabs.ai https://kj-dev-dashboard.netlify.app https://t2do.app)
 fi
 
-# Name of the env var holding a site's routing key ("" when there is none).
-key_var_for() {
-  case "$1" in
-    lavalabs) printf '%s' PD_KEY_LAVALABS_SITE ;;
-    dev-dashboard) printf '%s' PD_KEY_DEV_DASHBOARD ;;
-    t2do) printf '%s' PD_KEY_T2DO ;;
-    *) printf '' ;;
-  esac
-}
-
 # ---------------------------------------------------------------------------
 # HTTP check
 # ---------------------------------------------------------------------------
@@ -129,30 +124,47 @@ check_once() {
 }
 
 # ---------------------------------------------------------------------------
-# PagerDuty
+# Grafana IRM
 # ---------------------------------------------------------------------------
 resp_file="$(mktemp)" || {
   echo "::error::mktemp failed"
   exit 2
 }
-trap 'rm -f -- "$resp_file"' EXIT
+body_file="$(mktemp)" || {
+  rm -f -- "$resp_file"
+  echo "::error::mktemp failed"
+  exit 2
+}
+trap 'rm -f -- "$resp_file" "$body_file"' EXIT
+
+# 0 if $1 is usable as a webhook URL: https only, and no whitespace, control
+# character, double quote or backslash (it goes into a curl config line).
+irm_url_ok() {
+  case "$1" in
+    https://?*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *[[:space:]\"\\]* | *[[:cntrl:]]*) return 1 ;;
+  esac
+  return 0
+}
 
 run_url=""
 if [ -n "${GITHUB_RUN_ID:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
   run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 fi
 
-# Prints the event JSON. The routing key comes from the environment variable
-# named in $1 ($ENV inside jq), or is replaced by "[redacted]" when $1 is "".
+# Prints the event JSON. routing_key is the constant placeholder, never a secret.
 build_event() {
-  local key_var="$1" action="$2" site="$3" url="$4" summary="$5" reason="$6"
+  local action="$1" site="$2" url="$3" summary="$4" reason="$5"
   jq -c -n \
-    --arg kv "$key_var" --arg action "$action" --arg site "$site" \
+    --arg rk "$IRM_ROUTING_KEY_PLACEHOLDER" --arg action "$action" --arg site "$site" \
     --arg url "$url" --arg summary "$summary" --arg reason "$reason" \
     --arg run_url "$run_url" \
     --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
     {
-      routing_key: (if $kv == "" then "[redacted]" else $ENV[$kv] end),
+      routing_key: $rk,
       event_action: $action,
       dedup_key: ("site-down-" + $site)
     }
@@ -173,24 +185,26 @@ build_event() {
       else {} end'
 }
 
-# Sends one event. Returns 0 on HTTP 202, 1 otherwise. Logs no secrets: only
-# the HTTP status and PagerDuty's fixed "status" word.
+# Sends one event to $IRM_URL. Returns 0 on HTTP 200 or 202 (Grafana IRM
+# answers 200 "Ok."), 1 otherwise. Logs no secrets: only the HTTP status and the
+# response's fixed "status" word (if any).
 #
 # Tried at most twice, 3 seconds apart, and only for a network error, 429 or
 # 5xx (worst case 10+3+10 s). curl's --retry is not used because it obeys
 # Retry-After, which could push the run past the job timeout.
-pd_send() {
-  local key_var="$1" action="$2" site="$3" url="$4" summary="$5" reason="$6"
-  local http rc pd_status attempt=1
+irm_send() {
+  local action="$1" site="$2" url="$3" summary="$4" reason="$5"
+  local http rc irm_status attempt=1
+  build_event "$action" "$site" "$url" "$summary" "$reason" >"$body_file" || return 1
   while :; do
     : >"$resp_file"
-    http="$(build_event "$key_var" "$action" "$site" "$url" "$summary" "$reason" |
-      curl --silent --output "$resp_file" --write-out '%{http_code}' \
-        --max-time 10 --connect-timeout 5 \
+    http="$(printf 'url = "%s"\n' "$IRM_URL" |
+      curl --silent --config - --output "$resp_file" --write-out '%{http_code}' \
+        --max-time 10 --connect-timeout 5 --proto '=https' \
         --header 'Content-Type: application/json' --user-agent "$USER_AGENT" \
-        --data-binary @- "$PD_ENQUEUE_URL" 2>/dev/null)"
+        --data-binary @"$body_file" 2>/dev/null)"
     rc=$?
-    if [ "$rc" -eq 0 ] && [ "$http" = "202" ]; then
+    if [ "$rc" -eq 0 ] && { [ "$http" = "200" ] || [ "$http" = "202" ]; }; then
       break
     fi
     if [ "$attempt" -ge 2 ] || ! { [ "$rc" -ne 0 ] || [ "$http" = "000" ] || [ "$http" = "429" ] || [[ "$http" =~ ^5[0-9][0-9]$ ]]; }; then
@@ -199,12 +213,12 @@ pd_send() {
     attempt=2
     sleep 3
   done
-  pd_status="$(jq -r '.status // empty' "$resp_file" 2>/dev/null | tr -cd 'A-Za-z0-9 _-' | cut -c1-40)"
-  if [ "$rc" -eq 0 ] && [ "$http" = "202" ]; then
-    echo "PagerDuty $action for $site: accepted (HTTP 202${pd_status:+, $pd_status})."
+  irm_status="$(jq -r '.status // empty' "$resp_file" 2>/dev/null | tr -cd 'A-Za-z0-9 _-' | cut -c1-40)"
+  if [ "$rc" -eq 0 ] && { [ "$http" = "200" ] || [ "$http" = "202" ]; }; then
+    echo "Grafana IRM $action for $site: accepted (HTTP $http${irm_status:+, $irm_status})."
     return 0
   fi
-  echo "::warning title=PagerDuty $action failed::$site: HTTP ${http:-none}, exit $rc${pd_status:+, status \"$pd_status\"}. The site state is still reported by this job."
+  echo "::warning title=Grafana IRM $action failed::$site: HTTP ${http:-none}, exit $rc${irm_status:+, status \"$irm_status\"}. The site state is still reported by this job."
   return 1
 }
 
@@ -255,7 +269,21 @@ if [ "$failed" -gt 0 ]; then
   done
 fi
 
-echo "Sending PagerDuty events."
+echo "Sending Grafana IRM events."
+IRM_URL="${GRAFANA_IRM_SITE_HEALTH_URL:-}"
+irm_ready=0
+irm_skip_note="skipped (no webhook)"
+if [ -z "$IRM_URL" ]; then
+  echo "::notice title=Grafana IRM alerts skipped::GRAFANA_IRM_SITE_HEALTH_URL is empty or unset, so no Grafana IRM alerts were sent."
+elif ! irm_url_ok "$IRM_URL"; then
+  echo "::warning title=Grafana IRM alerts skipped::GRAFANA_IRM_SITE_HEALTH_URL is not a usable https URL (the value is not logged), so no Grafana IRM alerts were sent."
+  irm_skip_note="skipped (invalid webhook URL)"
+else
+  irm_ready=1
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    echo "::add-mask::$IRM_URL"
+  fi
+fi
 down=0
 alert_notes=()
 i=0
@@ -273,32 +301,16 @@ while [ "$i" -lt "$count" ]; do
     echo "::error title=Site down::$summary"
   fi
 
-  key_var="$(key_var_for "$site")"
-  key_set=0
-  if [ -n "$key_var" ] && [ -n "${!key_var:-}" ]; then
-    key_set=1
-  fi
-
   if [ "$dry_run" = "1" ]; then
-    echo "DRY RUN: would send this $action for $site (routing key ${key_var:-none}: $([ "$key_set" -eq 1 ] && echo set || echo not set)):"
-    build_event "" "$action" "$site" "$url" "$summary" "$detail"
+    echo "DRY RUN: would send this $action for $site (webhook GRAFANA_IRM_SITE_HEALTH_URL: $([ "$irm_ready" -eq 1 ] && echo set || echo "not set or not usable")):"
+    build_event "$action" "$site" "$url" "$summary" "$detail"
     alert_notes[i]="dry run"
-  elif [ "$key_set" -eq 0 ]; then
-    if [ -n "$key_var" ]; then
-      echo "::notice title=PagerDuty alert skipped::$key_var is empty or unset, so no PagerDuty $action was sent for $site."
-    else
-      echo "::notice title=PagerDuty alert skipped::$site has no PagerDuty routing key, so no PagerDuty $action was sent."
-    fi
-    alert_notes[i]="skipped (no routing key)"
+  elif [ "$irm_ready" -eq 0 ]; then
+    alert_notes[i]="$irm_skip_note"
+  elif irm_send "$action" "$site" "$url" "$summary" "$detail"; then
+    alert_notes[i]="$action sent"
   else
-    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-      echo "::add-mask::${!key_var}"
-    fi
-    if pd_send "$key_var" "$action" "$site" "$url" "$summary" "$detail"; then
-      alert_notes[i]="$action sent"
-    else
-      alert_notes[i]="$action FAILED"
-    fi
+    alert_notes[i]="$action FAILED"
   fi
   i=$((i + 1))
 done
@@ -307,7 +319,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### Site health"
     echo
-    echo "| Site | URL | State | Detail | PagerDuty |"
+    echo "| Site | URL | State | Detail | Grafana IRM |"
     echo "| --- | --- | --- | --- | --- |"
     i=0
     while [ "$i" -lt "$count" ]; do

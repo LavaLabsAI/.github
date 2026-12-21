@@ -348,7 +348,7 @@ run_watch STUB_IRM_STATUS=500
 expect "HTTP 500 is retried once (two attempts)" pd_count_is 2
 
 echo "== Grafana IRM: webhook URL must be https, and is never printed"
-for bad in "http://irm.grafana.test/hook" "ftp://irm.grafana.test/hook" "https://" 'https://irm.grafana.test/a"b' 'https://irm.grafana.test/a\b' "https://irm.grafana.test/a b"; do
+for bad in "http://irm.grafana.test/hook" "ftp://irm.grafana.test/hook" "https://" 'https://irm.grafana.test/a"b' 'https://irm.grafana.test/a\b' "https://irm.grafana.test/a b" "https://irm.grafana.test/a'b" "https://irm.grafana.test/'"; do
   new_case badurl
   set_checkpoint "$(lid 0)"
   run_watch GRAFANA_IRM_AUTH0_URL="$bad"
@@ -357,6 +357,19 @@ for bad in "http://irm.grafana.test/hook" "ftp://irm.grafana.test/hook" "https:/
   expect "rejected URL '$bad': no request made" [ ! -s "$case_dir/stub/requests.log" ]
   expect "rejected URL '$bad': URL not echoed" not_in_out "irm.grafana.test"
 done
+echo "== Grafana IRM: every webhook send is hardened; brace URLs are one transfer"
+new_case hardened
+set_checkpoint "$(lid 0)"
+run_watch
+expect "no webhook send lacked --disable as first argument or --globoff" [ ! -e "$case_dir/stub/irm-argv-violations" ]
+expect "every webhook send was counted as hardened" \
+  [ "$(wc -l <"$case_dir/stub/irm-argv-ok" | tr -d ' ')" = "$(cat "$case_dir/stub/irm-count")" ]
+new_case braces
+set_checkpoint "$(lid 0)"
+run_watch GRAFANA_IRM_AUTH0_URL='https://irm.grafana.test/h/{a,b}/[1-2]/'
+expect "a URL with { } , [ ] is accepted: exit 0" [ "$rc" -eq 0 ]
+expect "brace URL: three alerts, one request each (no globbing)" pd_count_is 3
+expect "brace URL: no argv violation" [ ! -e "$case_dir/stub/irm-argv-violations" ]
 new_case missing
 run_watch GRAFANA_IRM_AUTH0_URL=
 expect "missing GRAFANA_IRM_AUTH0_URL -> notice and exit 0" [ "$rc" -eq 0 ]

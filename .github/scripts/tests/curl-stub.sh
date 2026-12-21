@@ -22,11 +22,13 @@ set -u
 state="${STUB_STATE:?STUB_STATE must be set}"
 mkdir -p "$state"
 printf '%s\n' "$*" >>"$state/argv.log"
+first_arg="${1:-}" globoff=0
 out="" wout="" url="" data="" config=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output) out="$2"; shift 2 ;;
     --write-out) wout="$2"; shift 2 ;;
+    --globoff) globoff=1; shift ;;
     --config) config="$2"; shift 2 ;;
     --data-binary) data="$2"; shift 2 ;;
     --max-time | --connect-timeout | --header | --user-agent | --proto) shift 2 ;;
@@ -74,6 +76,15 @@ case "$url" in
   https://redirect.sites.test*) code=301 ;;
   https://down.sites.test*) code=503 ;;
   https://irm.grafana.test/*)
+    # Every webhook send must start with --disable (no ~/.curlrc) and pass
+    # --globoff. A violation is logged and the request refused, so tests fail.
+    if [ "$first_arg" != "--disable" ] || [ "$globoff" -ne 1 ]; then
+      echo "first=$first_arg globoff=$globoff" >>"$state/irm-argv-violations"
+      printf '' >"${out:-/dev/null}"
+      [ "$wout" = '%{http_code}' ] && printf '000'
+      exit 7
+    fi
+    printf 'ok\n' >>"$state/irm-argv-ok"
     n=$(($(cat "$state/irm-count" 2>/dev/null || echo 0) + 1))
     echo "$n" >"$state/irm-count"
     printf '%s' "$body" >"$state/irm-$n.json"

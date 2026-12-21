@@ -129,6 +129,15 @@ irm_requests() { grep -c -F -- 'irm.grafana.test' "$case_dir/stub/requests.log" 
 only_the_webhook_url() { # every irm request used exactly $IRM_URL
   [ "$(grep -F -- 'irm.grafana.test' "$case_dir/stub/requests.log" | sort -u)" = "$IRM_URL" ]
 }
+# Every webhook send started with --disable (first argument) and passed
+# --globoff: the stub logs a violation and refuses the request otherwise.
+sends_hardened() {
+  [ ! -e "$case_dir/stub/irm-argv-violations" ] \
+    && [ "$(wc -l <"$case_dir/stub/irm-argv-ok" 2>/dev/null | tr -d ' ')" = "$(irm_count)" ] \
+    && [ "$(irm_count)" -gt 0 ] \
+    && ! grep -F -- '--config -' "$case_dir/stub/argv.log" | grep -v -q '^--disable ' \
+    && grep -F -- '--config -' "$case_dir/stub/argv.log" | grep -q -- '--globoff'
+}
 # The URL (and its token) is nowhere in the log, curl's argv, a body, the summary.
 no_url_leaks() {
   local f
@@ -163,6 +172,7 @@ expect "routing_key is the constant placeholder in every event" \
   [ "$(irm_events | jq -r -s 'map(.routing_key) | unique | join(",")')" = "grafana-irm" ]
 expect "the down site's error annotation is logged" out_has '::error title=Site down::dev-dashboard (https://down.sites.test) is down: HTTP 503'
 expect "the webhook URL is nowhere in the log, argv, bodies or summary" no_url_leaks
+expect "every webhook send passes --disable as its first argument and --globoff" sends_hardened
 
 echo "== every site up after being down: resolves only, exit 0, 3xx counts as up"
 SEED="lavalabs t2do" run_case allup -- "$UP" "$UP2"
@@ -193,13 +203,21 @@ run_case nourl-up GRAFANA_IRM_SITE_HEALTH_URL= -- "$UP"
 expect "all up and no URL: exit 0" [ "$rc" -eq 0 ]
 
 echo "== the webhook URL must be https"
-for bad in "http://irm.grafana.test/hook" "ftp://irm.grafana.test/hook" "https://" 'https://irm.grafana.test/a"b' 'https://irm.grafana.test/a\b' "https://irm.grafana.test/a b"; do
+for bad in "http://irm.grafana.test/hook" "ftp://irm.grafana.test/hook" "https://" 'https://irm.grafana.test/a"b' 'https://irm.grafana.test/a\b' "https://irm.grafana.test/a b" "https://irm.grafana.test/a'b" "https://irm.grafana.test/'"; do
   run_case badurl GRAFANA_IRM_SITE_HEALTH_URL="$bad" -- "$DOWN"
   expect "rejected '$bad': warning, no request" [ "$(irm_requests)" = "0" ]
   expect "rejected '$bad': warning names the variable" out_has '::warning title=Grafana IRM alerts skipped::GRAFANA_IRM_SITE_HEALTH_URL is not a usable https URL'
   expect "rejected '$bad': exit status still from the site check (1)" [ "$rc" -eq 1 ]
   expect "rejected '$bad': value not echoed" out_lacks "irm.grafana.test"
 done
+
+echo "== brace/bracket URLs are sent as one transfer (--globoff), apostrophes are not accepted"
+run_case braces GRAFANA_IRM_SITE_HEALTH_URL='https://irm.grafana.test/h/{a,b}/[1-2]/' -- "$DOWN"
+expect "a URL with { } , [ ] is accepted and sent exactly once" irm_count_is 1
+expect "brace URL: hardened send (--disable first, --globoff)" sends_hardened
+run_case apos GRAFANA_IRM_SITE_HEALTH_URL="https://irm.grafana.test/it's" -- "$DOWN"
+expect "apostrophe URL: nothing sent" irm_count_is 0
+expect "apostrophe URL: warning, exit status from the site check" bash -c '[ "$2" -eq 1 ] && printf "%s" "$1" | grep -q "Grafana IRM alerts skipped::GRAFANA_IRM_SITE_HEALTH_URL is not a usable https URL"' _ "$out" "$rc"
 
 echo "== HTTP 200 and 202 are success; other statuses are failures"
 for st in 200 202; do

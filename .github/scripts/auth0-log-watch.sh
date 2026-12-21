@@ -111,14 +111,14 @@ if ! [[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
 fi
 
 # Only https webhook URLs, with nothing that could break out of a curl config
-# line (whitespace, control characters, double quote, backslash). The value is
-# never echoed.
+# line (whitespace, control characters, double or single quote, backslash). The
+# value is never echoed. curl runs with --disable and --globoff (see irm_send).
 case "$GRAFANA_IRM_AUTH0_URL" in
   https://?*) irm_url_shape=ok ;;
   *) irm_url_shape=bad ;;
 esac
 case "$GRAFANA_IRM_AUTH0_URL" in
-  *[[:space:]\"\\]* | *[[:cntrl:]]*) irm_url_shape=bad ;;
+  *[[:space:]\"\\\']* | *[[:cntrl:]]*) irm_url_shape=bad ;;
 esac
 if [ "$irm_url_shape" != "ok" ]; then
   echo "::error::GRAFANA_IRM_AUTH0_URL must be an https URL without spaces, quotes or backslashes (the value is not logged). No logs were read."
@@ -306,7 +306,7 @@ irm_send() {
   while :; do
     : >"$irm_resp"
     http="$(printf 'url = "%s"\n' "$GRAFANA_IRM_AUTH0_URL" |
-      curl --silent --config - --output "$irm_resp" --write-out '%{http_code}' \
+      curl --disable --silent --globoff --config - --output "$irm_resp" --write-out '%{http_code}' \
         --max-time 10 --connect-timeout 5 --proto '=https' \
         --header 'Content-Type: application/json' --user-agent "$USER_AGENT" \
         --data-binary @"$irm_body" 2>/dev/null)"

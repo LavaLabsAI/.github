@@ -5,7 +5,7 @@ locally on macOS `/bin/bash` 3.2 and on the Actions runner's bash 5.
 
 | Script | Workflow | What it does |
 | --- | --- | --- |
-| `site-health.sh` | `site-health.yml` (every 5 min) | Checks the public sites. Sends a Grafana IRM `trigger` when a site is down and `resolve` when it is up. |
+| `site-health.sh` | `site-health.yml` (every 5 min) | Checks the public sites. Sends a Grafana IRM `trigger` when a site is down and `resolve` only when a site recovers from a recorded failure (a healthy site that was not down sends nothing). |
 | `auth0-log-watch.sh` | `auth0-log-watch.yml` (every 10 min) | Reads new Auth0 tenant logs from a checkpoint and sends Grafana IRM `trigger` events for security-relevant logs. |
 | `auth0-log-filter.jq` | (used by the watcher) | Decides which logs page, and builds each alert event from validated structured fields only. |
 | `lib/clock.sh` | (used by the watcher) | Time-budget clock that never fires early on bash 3.2. |
@@ -35,6 +35,30 @@ webhook. Grafana IRM accepts that shape directly and ignores `routing_key`.
   not depend on any secret.
 - **Success is HTTP 200 or 202** (Grafana IRM answers 200 `Ok.`). A network
   error, 429 or 5xx is retried once after 3 seconds; any other status fails.
+- **Site health only resolves on recovery.** Grafana IRM turns a `resolve` with
+  no open alert group into a new alert group, so `site-health.sh` never sends
+  one for a healthy site that was not down. It keeps the ids of the sites it
+  last triggered in `.site-health-state/down` (one id per line, never a URL),
+  stored with `actions/cache` like the Auth0 checkpoint (restore the newest
+  `site-health-state-` entry, save a new one only when the list changed, also
+  when the check step exited 1). The workflow does not cancel a run in progress.
+  A `down` entry that is a symlink or not a regular file is never followed or
+  read; on write it is renamed to `down.bad.<random>` (not deleted) and replaced
+  by a regular file. Only the default branch sends live alerts and uses the
+  cache; `workflow_dispatch` on another branch is a dry run with no secret.
+
+  | Before | Now | Sends | State afterwards |
+  | --- | --- | --- | --- |
+  | healthy or no state | healthy | nothing | unchanged |
+  | healthy or no state | down | `trigger` | site recorded down |
+  | down | down | `trigger` (deduped by `dedup_key`) | unchanged |
+  | down | healthy | `resolve` | site cleared only if the resolve was accepted (HTTP 200/202); else kept, retried next run |
+
+  Missing, empty or corrupt state counts as "nothing was down". With no usable
+  webhook, or on a dry run, nothing is sent and the state is not changed.
+  A trigger that failed is still recorded (it may have been delivered). If the
+  cache is lost while a site is down, that alert is not auto-resolved: close it
+  in Grafana IRM by hand.
 - The old `PD_KEY_*` secrets are no longer read. They can be deleted on GitHub
   at any time.
 
@@ -185,7 +209,7 @@ Every alert carries `log_id` and a fixed `lookup` hint. Responders:
 ```sh
 bash .github/scripts/tests/test-auth0-log-filter.sh   # validators, alert schema, plant corpus, timing, no-network script paths
 bash .github/scripts/tests/test-auth0-log-watch.sh    # watcher: paging, checkpoint, errors, schema and plant via Grafana IRM, HTTP 200/202 vs failures, kill mid-run, clock
-bash .github/scripts/tests/test-site-health.sh        # site check: trigger/resolve events, single webhook, skip, 200/202, failures, URL never printed
+bash .github/scripts/tests/test-site-health.sh        # site check: trigger/resolve events, resolve-only-on-recovery state transitions, single webhook, skip, 200/202, failures, URL never printed
 ```
 
 - **No network:** all suites put `tests/curl-stub.sh` first on `PATH` as

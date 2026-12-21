@@ -7,7 +7,17 @@
 # 3. Sends one Events API v2 JSON event per site to a Grafana Cloud IRM
 #    (Alerting integration) webhook:
 #      down -> trigger, dedup_key site-down-<site>, severity critical
-#      up   -> resolve, same dedup_key (IRM ignores it if nothing is open)
+#      up after being down -> resolve, same dedup_key
+#      up and not down before -> nothing is sent
+#    "Down before" comes from a small state file (see SITE_HEALTH_STATE_DIR).
+#    A resolve is sent ONLY on recovery: Grafana IRM turns a resolve with no
+#    open alert group into a new alert group (that resolves itself), which
+#    would wake triage on every healthy check.
+#    State rules: a site is recorded as down once a trigger was sent (accepted
+#    or not); it is forgotten only when its resolve was accepted, so a failed
+#    resolve is retried next run. Missing or corrupt state counts as "no site
+#    was down". With no usable webhook, or on a dry run, nothing is sent and
+#    the state is left unchanged (dry run never writes it).
 #
 # Exit status: 1 if any site is still down after the retry, otherwise 0.
 # A missing or invalid webhook URL or a failed Grafana IRM request never
@@ -23,6 +33,11 @@
 #       events for every site. If it is empty or unset, alerts are skipped with
 #       a notice. Only https URLs are used; anything else is skipped with a
 #       warning.
+#   SITE_HEALTH_STATE_DIR     directory for the down-state file `down` (one site
+#                             id per line, never a URL; default
+#                             .site-health-state). The workflow keeps it in
+#                             actions/cache. Writes state_changed=true to
+#                             $GITHUB_OUTPUT when the file was rewritten.
 #   SITE_HEALTH_RETRY_DELAY   seconds to wait before the retry (default 20)
 #   SITE_HEALTH_MAX_TIME      curl --max-time for each check, seconds (default 10)
 #   SITE_HEALTH_DRY_RUN=1     print each event instead of sending it (the
@@ -284,16 +299,61 @@ else
     echo "::add-mask::$IRM_URL"
   fi
 fi
+
+# Down-state: the ids of the sites we last told Grafana IRM are down. It is the
+# only thing that lets a healthy check know whether a "resolve" is needed.
+# Missing, unreadable or corrupt state means "no site was down" (only exact id
+# lines count), so a cold start sends nothing for healthy sites.
+state_dir="${SITE_HEALTH_STATE_DIR:-.site-health-state}"
+state_file="$state_dir/down"
+
+was_down() { [ -f "$state_file" ] && grep -a -F -x -q -- "$1" "$state_file" 2>/dev/null; }
+
+# Writes $new_down (current sites only) atomically. Never contains a URL.
+write_state() {
+  local tmp id
+  mkdir -p -- "$state_dir" 2>/dev/null || return 1
+  tmp="$(mktemp "$state_dir/down.XXXXXX" 2>/dev/null)" || return 1
+  {
+    for id in ${new_down[@]+"${new_down[@]}"}; do
+      printf '%s\n' "$id"
+    done
+  } >"$tmp" 2>/dev/null && mv -f -- "$tmp" "$state_file" 2>/dev/null && return 0
+  rm -f -- "$tmp"
+  return 1
+}
+
 down=0
 alert_notes=()
+new_down=()
+old_down_list=""
+new_down_list=""
 i=0
 while [ "$i" -lt "$count" ]; do
   site="${site_ids[$i]}"
   url="${site_urls[$i]}"
   detail="${details[$i]}"
+  prev_down=0
+  if was_down "$site"; then
+    prev_down=1
+    old_down_list="$old_down_list $site"
+  fi
+
+  # What to send, and what to remember afterwards:
+  #   up,   was not down -> nothing at all
+  #   up,   was down     -> resolve; forget the site only if it was accepted
+  #   down               -> trigger (same dedup_key, so repeats are deduped);
+  #                         remember the site once a real send was attempted
+  # With no usable webhook, or on a dry run, nothing is sent, so the recorded
+  # state is left exactly as it was: marking a site down that IRM never heard
+  # about would later send a resolve with no open alert (a new alert group).
+  action=none
+  keep_down=$prev_down
   if [ "${states[$i]}" -eq 1 ]; then
-    action=resolve
-    summary="$site ($url) is up: $detail"
+    if [ "$prev_down" -eq 1 ]; then
+      action=resolve
+      summary="$site ($url) is up: $detail"
+    fi
   else
     action=trigger
     down=$((down + 1))
@@ -301,7 +361,9 @@ while [ "$i" -lt "$count" ]; do
     echo "::error title=Site down::$summary"
   fi
 
-  if [ "$dry_run" = "1" ]; then
+  if [ "$action" = "none" ]; then
+    alert_notes[i]="no change"
+  elif [ "$dry_run" = "1" ]; then
     echo "DRY RUN: would send this $action for $site (webhook GRAFANA_IRM_SITE_HEALTH_URL: $([ "$irm_ready" -eq 1 ] && echo set || echo "not set or not usable")):"
     build_event "$action" "$site" "$url" "$summary" "$detail"
     alert_notes[i]="dry run"
@@ -309,11 +371,34 @@ while [ "$i" -lt "$count" ]; do
     alert_notes[i]="$irm_skip_note"
   elif irm_send "$action" "$site" "$url" "$summary" "$detail"; then
     alert_notes[i]="$action sent"
+    [ "$action" = "resolve" ] && keep_down=0
+    [ "$action" = "trigger" ] && keep_down=1
   else
     alert_notes[i]="$action FAILED"
+    # A failed trigger may still have been delivered (timeout after send), so
+    # remember it: a missed resolve strands an open alert, a spurious one only
+    # opens an alert group that resolves itself. A failed resolve stays
+    # recorded, so the next run retries it.
+    [ "$action" = "trigger" ] && keep_down=1
+  fi
+  if [ "$keep_down" -eq 1 ]; then
+    new_down+=("$site")
+    new_down_list="$new_down_list $site"
   fi
   i=$((i + 1))
 done
+
+# Persist only when the set of down sites changed, and only on a real run.
+if [ "$dry_run" != "1" ] && [ "$new_down_list" != "$old_down_list" ]; then
+  if write_state; then
+    echo "Recorded down sites:${new_down_list:- none}."
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      echo "state_changed=true" >>"$GITHUB_OUTPUT"
+    fi
+  else
+    echo "::warning title=Site health state not saved::Could not write $state_file. A later recovery may not send its resolve."
+  fi
+fi
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {

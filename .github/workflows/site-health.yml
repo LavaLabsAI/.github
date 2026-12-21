@@ -1,8 +1,15 @@
 # Site-down health check (LAV-258).
 #
 # Every 5 minutes, checks the public sites and sends Events API v2 JSON
-# events to a Grafana Cloud IRM webhook: trigger when a site is down, resolve when
-# it is up. The job fails when any site is down, after all alerts are sent.
+# events to a Grafana Cloud IRM webhook: trigger when a site is down, and
+# resolve only when a site recovers from a failure the previous runs recorded
+# (a healthy site that was not down sends nothing). The job fails when any site
+# is down, after all alerts are sent.
+#
+# The down-site list lives in actions/cache (same pattern as auth0-log-watch):
+# restore picks the newest entry, a new entry is saved only when the list
+# changes. If the cache is evicted while a site is down (7 days unused), that
+# alert is not auto-resolved and must be closed by hand in Grafana IRM.
 #
 # Logic lives in .github/scripts/site-health.sh so it can be run locally.
 # Secret (optional; if missing, alerts are skipped with a notice):
@@ -18,10 +25,13 @@ on:
 # No token scopes by default; the job below asks only for what it needs.
 permissions: {}
 
-# Never let 5-minute runs stack up: a new run replaces one still in progress.
+# One run at a time. A run in progress is never cancelled: it may have sent a
+# trigger and not yet saved the down-state, and losing that state would strand
+# the alert (no resolve on recovery). At most one newer run waits, so runs
+# don't pile up.
 concurrency:
   group: site-health
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -29,14 +39,32 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: read # checkout only
+      contents: read # checkout only; actions/cache does not use GITHUB_TOKEN
     steps:
       - name: Check out the check script
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Restore down-state
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .site-health-state
+          key: site-health-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: site-health-state-
+
       - name: Check sites and notify Grafana IRM
+        id: check
         env:
           GRAFANA_IRM_SITE_HEALTH_URL: ${{ secrets.GRAFANA_IRM_SITE_HEALTH_URL }}
+          SITE_HEALTH_STATE_DIR: .site-health-state
         run: bash .github/scripts/site-health.sh
+
+      # Runs even when the check step exited 1 (a site is down: that is exactly
+      # when a trigger was sent and must be remembered). Not on cancel.
+      - name: Save down-state
+        if: ${{ !cancelled() && steps.check.outputs.state_changed == 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .site-health-state
+          key: site-health-state-${{ github.run_id }}-${{ github.run_attempt }}

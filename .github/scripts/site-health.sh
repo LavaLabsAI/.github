@@ -138,14 +138,15 @@ body_file="$(mktemp)" || {
 trap 'rm -f -- "$resp_file" "$body_file"' EXIT
 
 # 0 if $1 is usable as a webhook URL: https only, and no whitespace, control
-# character, double quote or backslash (it goes into a curl config line).
+# character, double or single quote or backslash (it goes into a curl config
+# line). curl runs with --disable (no ~/.curlrc) and --globoff (no {} [] globbing).
 irm_url_ok() {
   case "$1" in
     https://?*) ;;
     *) return 1 ;;
   esac
   case "$1" in
-    *[[:space:]\"\\]* | *[[:cntrl:]]*) return 1 ;;
+    *[[:space:]\"\\\']* | *[[:cntrl:]]*) return 1 ;;
   esac
   return 0
 }
@@ -199,7 +200,7 @@ irm_send() {
   while :; do
     : >"$resp_file"
     http="$(printf 'url = "%s"\n' "$IRM_URL" |
-      curl --silent --config - --output "$resp_file" --write-out '%{http_code}' \
+      curl --disable --silent --globoff --config - --output "$resp_file" --write-out '%{http_code}' \
         --max-time 10 --connect-timeout 5 --proto '=https' \
         --header 'Content-Type: application/json' --user-agent "$USER_AGENT" \
         --data-binary @"$body_file" 2>/dev/null)"

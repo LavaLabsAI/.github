@@ -308,18 +308,30 @@ fi
 state_dir="${SITE_HEALTH_STATE_DIR:-.site-health-state}"
 state_file="$state_dir/down"
 
-was_down() { [ -f "$state_file" ] && grep -a -F -x -q -- "$1" "$state_file" 2>/dev/null; }
+# Only a regular file is read. A symlink (to anything) or a directory at that
+# path is ignored and counts as no state: a symlink is never followed.
+was_down() { [ -f "$state_file" ] && [ ! -L "$state_file" ] && grep -a -F -x -q -- "$1" "$state_file" 2>/dev/null; }
 
 # Writes $new_down (current sites only) atomically. Never contains a URL.
+# If "down" is a symlink or anything but a regular file, it is first moved aside
+# (renamed, never followed, never deleted) to down.bad.<random> in the state
+# dir, so the new file is a regular file and `mv` cannot drop it inside a
+# directory. Returns 0 only when "down" is then a regular, non-symlink file.
 write_state() {
-  local tmp id
+  local tmp id aside
   mkdir -p -- "$state_dir" 2>/dev/null || return 1
+  if [ -L "$state_file" ] || { [ -e "$state_file" ] && [ ! -f "$state_file" ]; }; then
+    aside="$(mktemp -u "$state_dir/down.bad.XXXXXX" 2>/dev/null)" || return 1
+    mv -- "$state_file" "$aside" 2>/dev/null || return 1
+    echo "::warning title=Site health state moved aside::$state_file was not a regular file; moved to $aside."
+  fi
   tmp="$(mktemp "$state_dir/down.XXXXXX" 2>/dev/null)" || return 1
   {
     for id in ${new_down[@]+"${new_down[@]}"}; do
       printf '%s\n' "$id"
     done
-  } >"$tmp" 2>/dev/null && mv -f -- "$tmp" "$state_file" 2>/dev/null && return 0
+  } >"$tmp" 2>/dev/null && mv -f -- "$tmp" "$state_file" 2>/dev/null &&
+    [ -f "$state_file" ] && [ ! -L "$state_file" ] && return 0
   rm -f -- "$tmp"
   return 1
 }

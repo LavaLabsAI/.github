@@ -338,6 +338,53 @@ run_case outage3 -- "dev-dashboard=https://up.sites.test"
 expect_sh "webhook back: the pending resolve goes out" '[ "$(irm_count)" = 1 ] && irm_event 1 | jq -e ".event_action == \"resolve\""'
 STATE_DIR=""
 
+echo "== a state path that is not a regular file is never followed"
+# directory at "down": read as no state, replaced by a file, recovery resolves
+STATE_DIR="$tmp/dirdown-state"
+mkdir -p "$STATE_DIR/down/inner"
+run_case dd1 -- "$DOWN"
+expect_sh "dir at down: trigger sent, exit 1" '[ "$(irm_count)" = 1 ] && [ "$rc" -eq 1 ]'
+expect_sh "dir at down: now a regular file listing the site" '[ -f "$cur_state/down" ] && [ ! -L "$cur_state/down" ] && state_is "dev-dashboard"'
+expect_sh "dir at down: state_changed=true only after a regular file exists" 'state_changed_output'
+expect_sh "dir at down: the old directory was moved aside, not deleted" '[ -d "$(ls -d "$cur_state"/down.bad.* | head -n 1)/inner" ]'
+run_case dd2 -- "dev-dashboard=https://up.sites.test"
+expect_sh "dir at down: recovery sends the resolve" '[ "$(irm_count)" = 1 ] && irm_event 1 | jq -e ".event_action == \"resolve\" and .dedup_key == \"site-down-dev-dashboard\""'
+STATE_DIR=""
+# symlink to a directory
+mkdir -p "$tmp/linkdir"
+: >"$tmp/linkdir/keep"
+STATE_DIR="$tmp/lnkdir-state"
+mkdir -p "$STATE_DIR"
+ln -s "$tmp/linkdir" "$STATE_DIR/down"
+run_case sl1 -- "$DOWN"
+expect_sh "symlink to dir: replaced by a regular file, state_changed=true" '[ -f "$cur_state/down" ] && [ ! -L "$cur_state/down" ] && state_is "dev-dashboard" && state_changed_output'
+expect_sh "symlink to dir: target untouched (only its original file)" '[ "$(ls "$tmp/linkdir")" = "keep" ]'
+expect_sh "symlink to dir: the link itself was moved aside" '[ -L "$(ls -d "$cur_state"/down.bad.* | head -n 1)" ]'
+run_case sl2 -- "dev-dashboard=https://up.sites.test"
+expect_sh "symlink to dir: recovery resolves" '[ "$(irm_count)" = 1 ]'
+STATE_DIR=""
+# symlink to a file that says lavalabs is down: ignored when reading, never written through
+printf 'lavalabs\n' >"$tmp/linkfile"
+STATE_DIR="$tmp/lnkfile-state"
+mkdir -p "$STATE_DIR"
+ln -s "$tmp/linkfile" "$STATE_DIR/down"
+run_case sf1 -- "$UP"
+expect_sh "symlink to file: ignored on read, so no resolve" 'irm_count_is 0'
+run_case sf2 -- "$DOWN"
+expect_sh "symlink to file: target file never written through" '[ "$(cat "$tmp/linkfile")" = "lavalabs" ]'
+expect_sh "symlink to file: down is now a regular file with the site" '[ ! -L "$cur_state/down" ] && state_is "dev-dashboard"'
+STATE_DIR=""
+# the write cannot produce a regular file: warn, no state_changed
+mkdir -p "$tmp/ro-state"
+ln -s "$tmp/linkfile" "$tmp/ro-state/down"
+chmod 500 "$tmp/ro-state"
+STATE_DIR="$tmp/ro-state" run_case rodir -- "$DOWN"
+chmod 700 "$tmp/ro-state"
+expect_sh "unwritable dir with a symlink: warning, trigger still sent" 'printf "%s" "$out" | grep -q "::warning title=Site health state not saved" && [ "$(irm_count)" = 1 ]'
+expect_sh "unwritable dir: state_changed is NOT emitted" '! state_changed_output'
+expect_sh "unwritable dir: the symlink is still there, target untouched" '[ -L "$tmp/ro-state/down" ] && [ "$(cat "$tmp/linkfile")" = "lavalabs" ]'
+STATE_DIR=""
+
 echo "== the state file holds site ids only, never the webhook URL"
 SEED="lavalabs" run_case stateleak GITHUB_ACTIONS=true -- "$DOWN" "$UP"
 expect_sh "state file has no URL or token" '! grep -r -F -q -e "$IRM_TOKEN" -e irm.grafana.test -e https:// "$cur_state"'

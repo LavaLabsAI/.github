@@ -42,6 +42,10 @@ webhook. Grafana IRM accepts that shape directly and ignores `routing_key`.
   stored with `actions/cache` like the Auth0 checkpoint (restore the newest
   `site-health-state-` entry, save a new one only when the list changed, also
   when the check step exited 1). The workflow does not cancel a run in progress.
+  A `down` entry that is a symlink or not a regular file is never followed or
+  read; on write it is renamed to `down.bad.<random>` (not deleted) and replaced
+  by a regular file. Only the default branch sends live alerts and uses the
+  cache; `workflow_dispatch` on another branch is a dry run with no secret.
 
   | Before | Now | Sends | State afterwards |
   | --- | --- | --- | --- |

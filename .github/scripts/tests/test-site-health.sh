@@ -23,6 +23,10 @@ script="$(cd "$tests_dir/.." && pwd)/site-health.sh"
 
 tmp="$(mktemp -d)" || exit 2
 cleanup() {
+  # Some cases chmod a directory read-only; make everything removable first.
+  find "$tmp" -type d -exec chmod u+rwx {} + 2>/dev/null
+  # Symlinks are unlinked, never followed (find does not descend into them).
+  find "$tmp" -type l -exec rm -f -- {} + 2>/dev/null
   find "$tmp" -type f -delete 2>/dev/null
   find "$tmp" -depth -type d -exec rmdir {} \; 2>/dev/null
 }

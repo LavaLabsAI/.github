@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Site health check for the LavaLabs public sites (LAV-258).
+# Site health check for the LavaLabs public sites and COrE HQ (LAV-258).
 #
 # 1. Checks every site with curl. HTTP 2xx/3xx counts as up. Redirects are not
 #    followed, so a 3xx is up as-is.
@@ -33,6 +33,13 @@
 #       events for every site. If it is empty or unset, alerts are skipped with
 #       a notice. Only https URLs are used; anything else is skipped with a
 #       warning.
+#   SITE_HEALTH_HQ_URL
+#       The address checked for the extra site "core-hq" (COrE HQ). This repo
+#       and its Actions logs are public, so the address is a secret: it is
+#       masked, and the log and job summary show "private address" instead.
+#       Only the alert sent to Grafana IRM carries it. If it is empty or unset,
+#       that site is skipped with a notice; if it is not a usable https URL, with
+#       a warning. Used only with the built-in sites, not with id=url arguments.
 #   SITE_HEALTH_STATE_DIR     directory for the down-state file `down` (one site
 #                             id per line, never a URL; default
 #                             .site-health-state). The workflow keeps it in
@@ -82,8 +89,26 @@ done
 # ---------------------------------------------------------------------------
 # Sites: parallel indexed arrays (no associative arrays in bash 3.2).
 # ---------------------------------------------------------------------------
+# site_labels is what the public log and job summary show for a site's address:
+# the URL itself, or PRIVATE_LABEL when the URL is a secret.
+readonly PRIVATE_LABEL="private address"
 site_ids=()
 site_urls=()
+site_labels=()
+
+# 0 if $1 is a usable secret URL: https only, and no whitespace, control
+# character, double or single quote or backslash (the webhook URL goes into a
+# curl config line).
+secret_url_ok() {
+  case "$1" in
+    https://?*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *[[:space:]\"\\\']* | *[[:cntrl:]]*) return 1 ;;
+  esac
+  return 0
+}
 
 if [ "$#" -gt 0 ]; then
   for arg in "$@"; do
@@ -95,10 +120,26 @@ if [ "$#" -gt 0 ]; then
     fi
     site_ids+=("$id")
     site_urls+=("$url")
+    site_labels+=("$url")
   done
 else
   site_ids=(lavalabs dev-dashboard t2do)
   site_urls=(https://lavalabs.ai https://kj-dev-dashboard.netlify.app https://t2do.app)
+  site_labels=("${site_urls[@]}")
+
+  hq_url="${SITE_HEALTH_HQ_URL:-}"
+  if [ -z "$hq_url" ]; then
+    echo "::notice title=COrE HQ not checked::SITE_HEALTH_HQ_URL is empty or unset, so core-hq was not checked."
+  elif ! secret_url_ok "$hq_url"; then
+    echo "::warning title=COrE HQ not checked::SITE_HEALTH_HQ_URL is not a usable https URL (the value is not logged), so core-hq was not checked."
+  else
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      echo "::add-mask::$hq_url"
+    fi
+    site_ids+=(core-hq)
+    site_urls+=("$hq_url")
+    site_labels+=("$PRIVATE_LABEL")
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -152,20 +193,8 @@ body_file="$(mktemp)" || {
 }
 trap 'rm -f -- "$resp_file" "$body_file"' EXIT
 
-# 0 if $1 is usable as a webhook URL: https only, and no whitespace, control
-# character, double or single quote or backslash (it goes into a curl config
-# line). curl runs with --disable (no ~/.curlrc) and --globoff (no {} [] globbing).
-irm_url_ok() {
-  case "$1" in
-    https://?*) ;;
-    *) return 1 ;;
-  esac
-  case "$1" in
-    *[[:space:]\"\\\']* | *[[:cntrl:]]*) return 1 ;;
-  esac
-  return 0
-}
-
+# The webhook URL must pass secret_url_ok (above). curl runs with --disable (no
+# ~/.curlrc) and --globoff (no {} [] globbing).
 run_url=""
 if [ -n "${GITHUB_RUN_ID:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
   run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
@@ -252,9 +281,9 @@ while [ "$i" -lt "$count" ]; do
   states[i]=$CHECK_UP
   details[i]=$CHECK_DETAIL
   if [ "$CHECK_UP" -eq 1 ]; then
-    echo "  up    ${site_ids[$i]}  ${site_urls[$i]}  $CHECK_DETAIL"
+    echo "  up    ${site_ids[$i]}  ${site_labels[$i]}  $CHECK_DETAIL"
   else
-    echo "  FAIL  ${site_ids[$i]}  ${site_urls[$i]}  $CHECK_DETAIL (will retry)"
+    echo "  FAIL  ${site_ids[$i]}  ${site_labels[$i]}  $CHECK_DETAIL (will retry)"
   fi
   i=$((i + 1))
 done
@@ -276,9 +305,9 @@ if [ "$failed" -gt 0 ]; then
       states[i]=$CHECK_UP
       details[i]=$CHECK_DETAIL
       if [ "$CHECK_UP" -eq 1 ]; then
-        echo "  up    ${site_ids[$i]}  ${site_urls[$i]}  $CHECK_DETAIL (recovered on retry)"
+        echo "  up    ${site_ids[$i]}  ${site_labels[$i]}  $CHECK_DETAIL (recovered on retry)"
       else
-        echo "  DOWN  ${site_ids[$i]}  ${site_urls[$i]}  $CHECK_DETAIL"
+        echo "  DOWN  ${site_ids[$i]}  ${site_labels[$i]}  $CHECK_DETAIL"
       fi
     fi
     i=$((i + 1))
@@ -291,7 +320,7 @@ irm_ready=0
 irm_skip_note="skipped (no webhook)"
 if [ -z "$IRM_URL" ]; then
   echo "::notice title=Grafana IRM alerts skipped::GRAFANA_IRM_SITE_HEALTH_URL is empty or unset, so no Grafana IRM alerts were sent."
-elif ! irm_url_ok "$IRM_URL"; then
+elif ! secret_url_ok "$IRM_URL"; then
   echo "::warning title=Grafana IRM alerts skipped::GRAFANA_IRM_SITE_HEALTH_URL is not a usable https URL (the value is not logged), so no Grafana IRM alerts were sent."
   irm_skip_note="skipped (invalid webhook URL)"
 else
@@ -345,6 +374,7 @@ i=0
 while [ "$i" -lt "$count" ]; do
   site="${site_ids[$i]}"
   url="${site_urls[$i]}"
+  label="${site_labels[$i]}"
   detail="${details[$i]}"
   prev_down=0
   if was_down "$site"; then
@@ -371,14 +401,18 @@ while [ "$i" -lt "$count" ]; do
     action=trigger
     down=$((down + 1))
     summary="$site ($url) is down: $detail"
-    echo "::error title=Site down::$summary"
+    echo "::error title=Site down::$site ($label) is down: $detail"
   fi
 
   if [ "$action" = "none" ]; then
     alert_notes[i]="no change"
   elif [ "$dry_run" = "1" ]; then
     echo "DRY RUN: would send this $action for $site (webhook GRAFANA_IRM_SITE_HEALTH_URL: $([ "$irm_ready" -eq 1 ] && echo set || echo "not set or not usable")):"
-    build_event "$action" "$site" "$url" "$summary" "$detail"
+    # Printed to the log, so with the label, never a private address.
+    if [ "$action" = "trigger" ]; then
+      summary="$site ($label) is down: $detail"
+    fi
+    build_event "$action" "$site" "$label" "$summary" "$detail"
     alert_notes[i]="dry run"
   elif [ "$irm_ready" -eq 0 ]; then
     alert_notes[i]="$irm_skip_note"
@@ -423,7 +457,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     while [ "$i" -lt "$count" ]; do
       state=up
       [ "${states[$i]}" -eq 0 ] && state=DOWN
-      echo "| ${site_ids[$i]} | ${site_urls[$i]} | $state | ${details[$i]} | ${alert_notes[$i]} |"
+      echo "| ${site_ids[$i]} | ${site_labels[$i]} | $state | ${details[$i]} | ${alert_notes[$i]} |"
       i=$((i + 1))
     done
   } >>"$GITHUB_STEP_SUMMARY"

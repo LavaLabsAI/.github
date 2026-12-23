@@ -1,6 +1,6 @@
 # Site-down health check (LAV-258).
 #
-# Every 5 minutes, checks the public sites and sends Events API v2 JSON
+# Every 5 minutes, checks the public sites and COrE HQ, and sends Events API v2 JSON
 # events to a Grafana Cloud IRM webhook: trigger when a site is down, and
 # resolve only when a site recovers from a failure the previous runs recorded
 # (a healthy site that was not down sends nothing). The job fails when any site
@@ -15,8 +15,12 @@
 # alert is not auto-resolved and must be closed by hand in Grafana IRM.
 #
 # Logic lives in .github/scripts/site-health.sh so it can be run locally.
-# Secret (optional; if missing, alerts are skipped with a notice):
-#   GRAFANA_IRM_SITE_HEALTH_URL  one Grafana IRM webhook URL for all sites
+# Secrets (both optional):
+#   GRAFANA_IRM_SITE_HEALTH_URL  one Grafana IRM webhook URL for all sites; if
+#                                missing, alerts are skipped with a notice
+#   SITE_HEALTH_HQ_URL           the COrE HQ address to check as "core-hq"; if
+#                                missing, that site is skipped with a notice.
+#                                A secret because this repo and its logs are public.
 
 name: Site health
 
@@ -78,6 +82,8 @@ jobs:
           # Live alerts only on the default branch (ref_check); elsewhere a dry
           # run with no secret. A missing ref_check output means dry run.
           GRAFANA_IRM_SITE_HEALTH_URL: ${{ steps.ref_check.outputs.is_default == 'true' && secrets.GRAFANA_IRM_SITE_HEALTH_URL || '' }}
+          # Same gate: only the default branch checks COrE HQ.
+          SITE_HEALTH_HQ_URL: ${{ steps.ref_check.outputs.is_default == 'true' && secrets.SITE_HEALTH_HQ_URL || '' }}
           SITE_HEALTH_DRY_RUN: ${{ steps.ref_check.outputs.is_default == 'true' && '0' || '1' }}
           SITE_HEALTH_STATE_DIR: .site-health-state
         run: bash .github/scripts/site-health.sh

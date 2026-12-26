@@ -457,7 +457,10 @@ run_case hq-unset SITE_HEALTH_HQ_URL= --
 expect "no HQ secret: notice names it" out_has '::notice title=COrE HQ not checked::SITE_HEALTH_HQ_URL is empty or unset'
 expect "no HQ secret: only the three public sites are checked" out_has 'Checking 3 site(s)'
 expect "no HQ secret: nothing sent for core-hq" [ -z "$(event_for site-down-core-hq)" ]
-for bad in "http://down.sites.test/$hq_path" "https://" "https://down.sites.test/$hq_path a" "https://down.sites.test/$hq_path\"x" "$hq_path" \
+label63="$(printf 'a%.0s' {1..63})"
+for bad in "https://a$label63.sites.test/$hq_path" "https://$label63.$label63.$label63.$label63/$hq_path" \
+  "https://down.sites.test:000000/$hq_path" "https://down.sites.test:0065536/$hq_path" "https://down.sites.test../$hq_path" \
+  "http://down.sites.test/$hq_path" "https://" "https://down.sites.test/$hq_path a" "https://down.sites.test/$hq_path\"x" "$hq_path" \
   "https://?$hq_path" "https:///$hq_path" "https://#$hq_path" "https://:443/$hq_path" "https://localhost/$hq_path" \
   "https://down..test/$hq_path" "https://-down.sites.test/$hq_path" "https://down.sites.test:/$hq_path" \
   "https://down.sites.test:0/$hq_path" "https://down.sites.test:65536/$hq_path" "https://down.sites.test:44x/$hq_path" \
@@ -498,11 +501,14 @@ expect "HQ address with {} and []: checked with --globoff" \
   bash -c 'grep -F -- "$2" "$1" | grep -q -- "--globoff"' _ "$case_dir/stub/argv.log" "$hq_path"
 expect "every request passes --globoff" bash -c '! grep -v -q -- "--globoff" "$1"' _ "$case_dir/stub/argv.log"
 hq_n=0
-for good in "https://up.sites.test" "https://up.sites.test:443/$hq_path" "https://up.sites.test:65535/$hq_path" "https://up.sites.test?$hq_path"; do
+for good in "https://up.sites.test" "https://up.sites.test:443/$hq_path" "https://up.sites.test:65535/$hq_path" "https://up.sites.test?$hq_path" \
+  "https://up.sites.test./$hq_path" "https://up.sites.test:000443/$hq_path"; do
   hq_n=$((hq_n + 1))
   run_case "hq-good-$hq_n" SITE_HEALTH_HQ_URL="$good" --
   expect "well-formed HQ address is checked and up" out_has 'up    core-hq  private address  HTTP 200'
 done
+run_case hq-long-label SITE_HEALTH_HQ_URL="https://$label63.sites.test/$hq_path" --
+expect "HQ address with a 63-character label (the limit) is checked" hq_checked
 run_case hq-args SITE_HEALTH_HQ_URL="$HQ_DOWN" -- "$UP"
 expect "id=url arguments replace the built-in list, HQ included" bash -c '! grep -F -q -- "$2" "$1"' _ "$case_dir/stub/requests.log" "$hq_path"
 

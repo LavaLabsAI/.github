@@ -117,14 +117,16 @@ secret_url_ok() {
 }
 
 # 0 if $1 is a usable COrE HQ address: a usable secret URL with a full host name
-# (at least one dot, no user:password@) and, if it has a port, one in 1-65535.
+# (at least one dot, DNS length limits, no user:password@) and, if it has a
+# port, one in 1-65535. A final root dot and a zero-padded port are valid.
 # A malformed address is skipped with a warning, never reported as an outage.
 hq_url_ok() {
-  local label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' re port
+  local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?' re port
   secret_url_ok "$1" || return 1
-  re="^https://$label(\\.$label)+(:([0-9]{1,5}))?([/?#].*)?\$"
+  re="^https://($label(\\.$label)+)\\.?(:0*([0-9]{1,5}))?([/?#].*)?\$"
   [[ "$1" =~ $re ]] || return 1
-  port="${BASH_REMATCH[5]:-}"
+  port="${BASH_REMATCH[6]:-}"
+  [ "${#BASH_REMATCH[1]}" -le 253 ] || return 1
   [ -z "$port" ] || { [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ]; }
 }
 

@@ -32,7 +32,9 @@ webhook. Grafana IRM accepts that shape directly and ignores `routing_key`.
   masked; the alert in Grafana IRM carries the real address. The site id, its
   state and the HTTP status are still public. Missing secret: a notice, and only
   the three public sites are checked; an HQ outage already recorded stays
-  recorded, so its alert is resolved once HQ is checked again and is up. HQ
+  recorded, so its alert is resolved once HQ is checked again and is up. A
+  malformed address (no full host name, a bad port, or a `user:password@` part)
+  is skipped the same way, with a warning, and is never reported as an outage. HQ
   alerts use the same Site Health webhook.
 - **https only:** a URL that is not `https://`, or that contains whitespace, a
   control character, a double quote or a backslash, is refused. `site-health.sh`

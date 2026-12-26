@@ -116,6 +116,18 @@ secret_url_ok() {
   return 0
 }
 
+# 0 if $1 is a usable COrE HQ address: a usable secret URL with a full host name
+# (at least one dot, no user:password@) and, if it has a port, one in 1-65535.
+# A malformed address is skipped with a warning, never reported as an outage.
+hq_url_ok() {
+  local label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' re port
+  secret_url_ok "$1" || return 1
+  re="^https://$label(\\.$label)+(:([0-9]{1,5}))?([/?#].*)?\$"
+  [[ "$1" =~ $re ]] || return 1
+  port="${BASH_REMATCH[5]:-}"
+  [ -z "$port" ] || { [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ]; }
+}
+
 if [ "$#" -gt 0 ]; then
   for arg in "$@"; do
     id="${arg%%=*}"
@@ -137,7 +149,7 @@ else
   if [ -z "$hq_url" ]; then
     hq_skipped=1
     echo "::notice title=COrE HQ not checked::SITE_HEALTH_HQ_URL is empty or unset, so core-hq was not checked."
-  elif ! secret_url_ok "$hq_url"; then
+  elif ! hq_url_ok "$hq_url"; then
     hq_skipped=1
     echo "::warning title=COrE HQ not checked::SITE_HEALTH_HQ_URL is not a usable https URL (the value is not logged), so core-hq was not checked."
   else

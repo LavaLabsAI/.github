@@ -457,11 +457,17 @@ run_case hq-unset SITE_HEALTH_HQ_URL= --
 expect "no HQ secret: notice names it" out_has '::notice title=COrE HQ not checked::SITE_HEALTH_HQ_URL is empty or unset'
 expect "no HQ secret: only the three public sites are checked" out_has 'Checking 3 site(s)'
 expect "no HQ secret: nothing sent for core-hq" [ -z "$(event_for site-down-core-hq)" ]
-for bad in "http://down.sites.test/$hq_path" "https://" "https://down.sites.test/$hq_path a" "https://down.sites.test/$hq_path\"x" "$hq_path"; do
+for bad in "http://down.sites.test/$hq_path" "https://" "https://down.sites.test/$hq_path a" "https://down.sites.test/$hq_path\"x" "$hq_path" \
+  "https://?$hq_path" "https:///$hq_path" "https://#$hq_path" "https://:443/$hq_path" "https://localhost/$hq_path" \
+  "https://down..test/$hq_path" "https://-down.sites.test/$hq_path" "https://down.sites.test:/$hq_path" \
+  "https://down.sites.test:0/$hq_path" "https://down.sites.test:65536/$hq_path" "https://down.sites.test:44x/$hq_path" \
+  "https://user:pw@down.sites.test/$hq_path"; do
   run_case hq-bad GITHUB_ACTIONS=true SITE_HEALTH_HQ_URL="$bad" --
   expect "unusable HQ address is refused with a warning" out_has '::warning title=COrE HQ not checked::'
   expect "unusable HQ address is not checked" bash -c '! grep -F -q -- "$2" "$1"' _ "$case_dir/stub/requests.log" "$hq_path"
   expect "unusable HQ address is not printed" out_lacks "$hq_path"
+  expect "unusable HQ address: no alert for core-hq" [ -z "$(event_for site-down-core-hq)" ]
+  expect_sh "unusable HQ address: core-hq not recorded as down" '! grep -q core-hq "$cur_state/down"'
   rm -f -- "$case_dir/stub/requests.log"
 done
 run_case hq-redirect SITE_HEALTH_HQ_URL="https://redirect.sites.test/$hq_path" --
@@ -491,6 +497,12 @@ run_case hq-glob SITE_HEALTH_HQ_URL="$HQ_UP?a={x,y}&b[c]=1" --
 expect "HQ address with {} and []: checked with --globoff" \
   bash -c 'grep -F -- "$2" "$1" | grep -q -- "--globoff"' _ "$case_dir/stub/argv.log" "$hq_path"
 expect "every request passes --globoff" bash -c '! grep -v -q -- "--globoff" "$1"' _ "$case_dir/stub/argv.log"
+hq_n=0
+for good in "https://up.sites.test" "https://up.sites.test:443/$hq_path" "https://up.sites.test:65535/$hq_path" "https://up.sites.test?$hq_path"; do
+  hq_n=$((hq_n + 1))
+  run_case "hq-good-$hq_n" SITE_HEALTH_HQ_URL="$good" --
+  expect "well-formed HQ address is checked and up" out_has 'up    core-hq  private address  HTTP 200'
+done
 run_case hq-args SITE_HEALTH_HQ_URL="$HQ_DOWN" -- "$UP"
 expect "id=url arguments replace the built-in list, HQ included" bash -c '! grep -F -q -- "$2" "$1"' _ "$case_dir/stub/requests.log" "$hq_path"
 

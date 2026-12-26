@@ -464,6 +464,33 @@ for bad in "http://down.sites.test/$hq_path" "https://" "https://down.sites.test
   expect "unusable HQ address is not printed" out_lacks "$hq_path"
   rm -f -- "$case_dir/stub/requests.log"
 done
+run_case hq-redirect SITE_HEALTH_HQ_URL="https://redirect.sites.test/$hq_path" --
+expect "HQ redirect: counts as down" grep -F -q '| core-hq | private address | DOWN | HTTP 301 (redirect, expected 2xx) | trigger sent |' "$case_dir/summary.md"
+expect "HQ redirect: trigger sent with the reason" jq -e '.event_action == "trigger" and .payload.custom_details.reason == "HTTP 301 (redirect, expected 2xx)"' <<<"$(event_for site-down-core-hq)"
+expect "HQ redirect: the address is nowhere public" hq_private
+# HQ down, then its secret is removed or broken while other sites change state,
+# then HQ is back: the outage must still be recorded, so the resolve is sent.
+hq_n=0
+for bad in "" "http://down.sites.test/$hq_path"; do
+  hq_n=$((hq_n + 1))
+  STATE_DIR="$tmp/hq-kept-state-$hq_n"
+  SEED="core-hq" run_case "hq-kept-$hq_n" SITE_HEALTH_HQ_URL="$bad" --
+  expect "HQ skipped while down: outage kept when other sites change" state_is "core-hq dev-dashboard lavalabs t2do"
+  expect "HQ skipped while down: nothing sent for it" [ -z "$(event_for site-down-core-hq)" ]
+  run_case "hq-kept-again-$hq_n" SITE_HEALTH_HQ_URL="$bad" --
+  expect "HQ still skipped: outage kept" state_is "core-hq dev-dashboard lavalabs t2do"
+  expect_sh "HQ still skipped: no state change" '! state_changed_output'
+  run_case "hq-kept-back-$hq_n" SITE_HEALTH_HQ_URL="$HQ_UP" --
+  expect "HQ checked again and up: resolve sent" jq -e '.event_action == "resolve"' <<<"$(event_for site-down-core-hq)"
+  expect "HQ checked again and up: forgotten in the state" state_is "dev-dashboard lavalabs t2do"
+  STATE_DIR=""
+done
+run_case hq-skipped-up SITE_HEALTH_HQ_URL= --
+expect "HQ skipped and not down before: not recorded" state_is "dev-dashboard lavalabs t2do"
+run_case hq-glob SITE_HEALTH_HQ_URL="$HQ_UP?a={x,y}&b[c]=1" --
+expect "HQ address with {} and []: checked with --globoff" \
+  bash -c 'grep -F -- "$2" "$1" | grep -q -- "--globoff"' _ "$case_dir/stub/argv.log" "$hq_path"
+expect "every request passes --globoff" bash -c '! grep -v -q -- "--globoff" "$1"' _ "$case_dir/stub/argv.log"
 run_case hq-args SITE_HEALTH_HQ_URL="$HQ_DOWN" -- "$UP"
 expect "id=url arguments replace the built-in list, HQ included" bash -c '! grep -F -q -- "$2" "$1"' _ "$case_dir/stub/requests.log" "$hq_path"
 

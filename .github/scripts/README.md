@@ -24,12 +24,16 @@ webhook. Grafana IRM accepts that shape directly and ignores `routing_key`.
   site check and the job's exit status are unchanged). `auth0-log-watch.sh`
   logs a notice and succeeds without reading logs.
 - **COrE HQ (`core-hq`)** is checked only when the repo secret
-  `SITE_HEALTH_HQ_URL` holds its address: a page that answers 2xx or 3xx when
-  signed out, such as the sign-in page. This repo and its Actions logs are
+  `SITE_HEALTH_HQ_URL` holds its address. Use the exact sign-in page, which
+  answers 2xx when signed out. Unlike the public sites, a redirect (3xx) counts
+  as down: HQ redirects signed-out visitors before any page renders, so a
+  redirect does not show that its pages work. This repo and its Actions logs are
   public, so the log and job summary show `private address` and the value is
   masked; the alert in Grafana IRM carries the real address. The site id, its
   state and the HTTP status are still public. Missing secret: a notice, and only
-  the three public sites are checked. HQ alerts use the same Site Health webhook.
+  the three public sites are checked; an HQ outage already recorded stays
+  recorded, so its alert is resolved once HQ is checked again and is up. HQ
+  alerts use the same Site Health webhook.
 - **https only:** a URL that is not `https://`, or that contains whitespace, a
   control character, a double quote or a backslash, is refused. `site-health.sh`
   warns and skips alerts; `auth0-log-watch.sh` fails the run before reading logs.

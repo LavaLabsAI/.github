@@ -18,7 +18,8 @@
 # Secrets (both optional):
 #   GRAFANA_IRM_SITE_HEALTH_URL  one Grafana IRM webhook URL for all sites; if
 #                                missing, alerts are skipped with a notice
-#   SITE_HEALTH_HQ_URL           the COrE HQ address to check as "core-hq"; if
+#   SITE_HEALTH_HQ_URL           the exact COrE HQ sign-in page, checked as
+#                                "core-hq" (must answer 2xx, not a redirect); if
 #                                missing, that site is skipped with a notice.
 #                                A secret because this repo and its logs are public.
 

@@ -5,7 +5,7 @@ locally on macOS `/bin/bash` 3.2 and on the Actions runner's bash 5.
 
 | Script | Workflow | What it does |
 | --- | --- | --- |
-| `site-health.sh` | `site-health.yml` (every 5 min) | Checks the public sites. Sends a Grafana IRM `trigger` when a site is down and `resolve` only when a site recovers from a recorded failure (a healthy site that was not down sends nothing). |
+| `site-health.sh` | `site-health.yml` (every 5 min) | Checks the public sites and COrE HQ. Sends a Grafana IRM `trigger` when a site is down and `resolve` only when a site recovers from a recorded failure (a healthy site that was not down sends nothing). |
 | `auth0-log-watch.sh` | `auth0-log-watch.yml` (every 10 min) | Reads new Auth0 tenant logs from a checkpoint and sends Grafana IRM `trigger` events for security-relevant logs. |
 | `auth0-log-filter.jq` | (used by the watcher) | Decides which logs page, and builds each alert event from validated structured fields only. |
 | `lib/clock.sh` | (used by the watcher) | Time-budget clock that never fires early on bash 3.2. |
@@ -23,6 +23,19 @@ webhook. Grafana IRM accepts that shape directly and ignores `routing_key`.
 - **Missing secret:** `site-health.sh` logs a notice and skips alerts (the
   site check and the job's exit status are unchanged). `auth0-log-watch.sh`
   logs a notice and succeeds without reading logs.
+- **COrE HQ (`core-hq`)** is checked only when the repo secret
+  `SITE_HEALTH_HQ_URL` holds its address. Use the exact sign-in page, which
+  answers 2xx when signed out. Unlike the public sites, a redirect (3xx) counts
+  as down: HQ redirects signed-out visitors before any page renders, so a
+  redirect does not show that its pages work. This repo and its Actions logs are
+  public, so the log and job summary show `private address` and the value is
+  masked; the alert in Grafana IRM carries the real address. The site id, its
+  state and the HTTP status are still public. Missing secret: a notice, and only
+  the three public sites are checked; an HQ outage already recorded stays
+  recorded, so its alert is resolved once HQ is checked again and is up. A
+  malformed address (no full host name, a bad port, or a `user:password@` part)
+  is skipped the same way, with a warning, and is never reported as an outage. HQ
+  alerts use the same Site Health webhook.
 - **https only:** a URL that is not `https://`, or that contains whitespace, a
   control character, a double quote or a backslash, is refused. `site-health.sh`
   warns and skips alerts; `auth0-log-watch.sh` fails the run before reading logs.

@@ -11,7 +11,8 @@
 # every event goes to the single webhook URL from GRAFANA_IRM_SITE_HEALTH_URL,
 # the missing/invalid-URL skip, that HTTP 200 and 202 are success and other
 # statuses are failures, retries, and that the webhook URL never appears in
-# the log, in curl's argv, in an event body or in the state file.
+# the log, in curl's argv, in an event body or in the state file. Also checks the
+# COrE HQ site: only with its secret, and its address never in the log or summary.
 #
 # Run: bash .github/scripts/tests/test-site-health.sh   (bash 3.2+, jq)
 
@@ -414,6 +415,102 @@ expect "dry run prints the trigger event with the placeholder routing_key" \
   jq -e '.routing_key == "grafana-irm" and .event_action == "trigger" and .dedup_key == "site-down-dev-dashboard"' <<<"$event"
 expect "dry run sends nothing to the webhook" irm_count_is 0
 expect "dry run does not print the URL" no_url_leaks
+
+echo "== COrE HQ (core-hq): checked from the secret SITE_HEALTH_HQ_URL, address never public"
+# No site arguments, so these use the built-in list. The stub refuses the three
+# public sites, so they are down in every case here.
+hq_path="signed-out-page-7b2d"
+HQ_DOWN="https://down.sites.test/$hq_path"
+HQ_UP="https://up.sites.test/$hq_path"
+hq_checked() { grep -F -q -- "$hq_path" "$case_dir/stub/requests.log"; }
+hq_private() { # the address is nowhere public: log (but for add-mask), summary, state
+  ! printf '%s\n' "$out" | grep -v '^::add-mask::' | grep -F -e "$hq_path" -e sites.test >/dev/null \
+    && ! grep -F -q -e "$hq_path" -e sites.test "$case_dir/summary.md" \
+    && { [ ! -e "$cur_state/down" ] || ! grep -F -q -e "$hq_path" "$cur_state/down"; }
+}
+run_case hq-down GITHUB_ACTIONS=true SITE_HEALTH_HQ_URL="$HQ_DOWN" --
+expect "HQ down: the job fails" [ "$rc" -eq 1 ]
+expect "HQ down: one trigger for each of the four sites" irm_count_is 4
+expect "HQ down: trigger for core-hq carries the real address to Grafana IRM" \
+  jq -e --arg u "$HQ_DOWN" '.event_action == "trigger" and .payload.severity == "critical" and .payload.component == "core-hq"
+         and .payload.source == $u and .payload.custom_details == {site: "core-hq", url: $u, reason: "HTTP 503"}
+         and .payload.summary == "core-hq (\($u)) is down: HTTP 503"' <<<"$(event_for site-down-core-hq)"
+expect "HQ down: recorded in the state by id" state_is "core-hq dev-dashboard lavalabs t2do"
+expect "HQ down: error annotation without the address" out_has '::error title=Site down::core-hq (private address) is down: HTTP 503'
+expect "HQ down: summary row without the address" grep -F -q '| core-hq | private address | DOWN | HTTP 503 | trigger sent |' "$case_dir/summary.md"
+expect "HQ down: the address is masked on Actions" out_has "^::add-mask::$HQ_DOWN\$"
+expect "HQ down: the address is nowhere public" hq_private
+expect "HQ down: the webhook URL is still nowhere public" no_url_leaks
+expect "public sites still show their address" out_has 'lavalabs  https://lavalabs\.ai'
+SEED="core-hq" run_case hq-up SITE_HEALTH_HQ_URL="$HQ_UP" --
+expect "HQ recovered: resolve for core-hq" jq -e '.event_action == "resolve"' <<<"$(event_for site-down-core-hq)"
+expect "HQ recovered: forgotten in the state" state_is "dev-dashboard lavalabs t2do"
+expect "HQ recovered: the address is nowhere public" hq_private
+run_case hq-healthy SITE_HEALTH_HQ_URL="$HQ_UP" --
+expect "HQ healthy and not down before: checked" hq_checked
+expect "HQ healthy and not down before: nothing sent for it" [ -z "$(event_for site-down-core-hq)" ]
+run_case hq-dry SITE_HEALTH_DRY_RUN=1 SITE_HEALTH_HQ_URL="$HQ_DOWN" --
+expect "HQ dry run: would send the trigger" out_has 'DRY RUN: would send this trigger for core-hq'
+expect "HQ dry run: nothing sent" irm_count_is 0
+expect "HQ dry run: the address is nowhere public" hq_private
+run_case hq-unset SITE_HEALTH_HQ_URL= --
+expect "no HQ secret: notice names it" out_has '::notice title=COrE HQ not checked::SITE_HEALTH_HQ_URL is empty or unset'
+expect "no HQ secret: only the three public sites are checked" out_has 'Checking 3 site(s)'
+expect "no HQ secret: nothing sent for core-hq" [ -z "$(event_for site-down-core-hq)" ]
+label63="$(printf 'a%.0s' {1..63})"
+for bad in "https://a$label63.sites.test/$hq_path" "https://$label63.$label63.$label63.$label63/$hq_path" \
+  "https://down.sites.test:000000/$hq_path" "https://down.sites.test:0065536/$hq_path" "https://down.sites.test../$hq_path" \
+  "http://down.sites.test/$hq_path" "https://" "https://down.sites.test/$hq_path a" "https://down.sites.test/$hq_path\"x" "$hq_path" \
+  "https://?$hq_path" "https:///$hq_path" "https://#$hq_path" "https://:443/$hq_path" "https://localhost/$hq_path" \
+  "https://down..test/$hq_path" "https://-down.sites.test/$hq_path" "https://down.sites.test:/$hq_path" \
+  "https://down.sites.test:0/$hq_path" "https://down.sites.test:65536/$hq_path" "https://down.sites.test:44x/$hq_path" \
+  "https://user:pw@down.sites.test/$hq_path"; do
+  run_case hq-bad GITHUB_ACTIONS=true SITE_HEALTH_HQ_URL="$bad" --
+  expect "unusable HQ address is refused with a warning" out_has '::warning title=COrE HQ not checked::'
+  expect "unusable HQ address is not checked" bash -c '! grep -F -q -- "$2" "$1"' _ "$case_dir/stub/requests.log" "$hq_path"
+  expect "unusable HQ address is not printed" out_lacks "$hq_path"
+  expect "unusable HQ address: no alert for core-hq" [ -z "$(event_for site-down-core-hq)" ]
+  expect_sh "unusable HQ address: core-hq not recorded as down" '! grep -q core-hq "$cur_state/down"'
+  rm -f -- "$case_dir/stub/requests.log"
+done
+run_case hq-redirect SITE_HEALTH_HQ_URL="https://redirect.sites.test/$hq_path" --
+expect "HQ redirect: counts as down" grep -F -q '| core-hq | private address | DOWN | HTTP 301 (redirect, expected 2xx) | trigger sent |' "$case_dir/summary.md"
+expect "HQ redirect: trigger sent with the reason" jq -e '.event_action == "trigger" and .payload.custom_details.reason == "HTTP 301 (redirect, expected 2xx)"' <<<"$(event_for site-down-core-hq)"
+expect "HQ redirect: the address is nowhere public" hq_private
+# HQ down, then its secret is removed or broken while other sites change state,
+# then HQ is back: the outage must still be recorded, so the resolve is sent.
+hq_n=0
+for bad in "" "http://down.sites.test/$hq_path"; do
+  hq_n=$((hq_n + 1))
+  STATE_DIR="$tmp/hq-kept-state-$hq_n"
+  SEED="core-hq" run_case "hq-kept-$hq_n" SITE_HEALTH_HQ_URL="$bad" --
+  expect "HQ skipped while down: outage kept when other sites change" state_is "core-hq dev-dashboard lavalabs t2do"
+  expect "HQ skipped while down: nothing sent for it" [ -z "$(event_for site-down-core-hq)" ]
+  run_case "hq-kept-again-$hq_n" SITE_HEALTH_HQ_URL="$bad" --
+  expect "HQ still skipped: outage kept" state_is "core-hq dev-dashboard lavalabs t2do"
+  expect_sh "HQ still skipped: no state change" '! state_changed_output'
+  run_case "hq-kept-back-$hq_n" SITE_HEALTH_HQ_URL="$HQ_UP" --
+  expect "HQ checked again and up: resolve sent" jq -e '.event_action == "resolve"' <<<"$(event_for site-down-core-hq)"
+  expect "HQ checked again and up: forgotten in the state" state_is "dev-dashboard lavalabs t2do"
+  STATE_DIR=""
+done
+run_case hq-skipped-up SITE_HEALTH_HQ_URL= --
+expect "HQ skipped and not down before: not recorded" state_is "dev-dashboard lavalabs t2do"
+run_case hq-glob SITE_HEALTH_HQ_URL="$HQ_UP?a={x,y}&b[c]=1" --
+expect "HQ address with {} and []: checked with --globoff" \
+  bash -c 'grep -F -- "$2" "$1" | grep -q -- "--globoff"' _ "$case_dir/stub/argv.log" "$hq_path"
+expect "every request passes --globoff" bash -c '! grep -v -q -- "--globoff" "$1"' _ "$case_dir/stub/argv.log"
+hq_n=0
+for good in "https://up.sites.test" "https://up.sites.test:443/$hq_path" "https://up.sites.test:65535/$hq_path" "https://up.sites.test?$hq_path" \
+  "https://up.sites.test./$hq_path" "https://up.sites.test:000443/$hq_path"; do
+  hq_n=$((hq_n + 1))
+  run_case "hq-good-$hq_n" SITE_HEALTH_HQ_URL="$good" --
+  expect "well-formed HQ address is checked and up" out_has 'up    core-hq  private address  HTTP 200'
+done
+run_case hq-long-label SITE_HEALTH_HQ_URL="https://$label63.sites.test/$hq_path" --
+expect "HQ address with a 63-character label (the limit) is checked" hq_checked
+run_case hq-args SITE_HEALTH_HQ_URL="$HQ_DOWN" -- "$UP"
+expect "id=url arguments replace the built-in list, HQ included" bash -c '! grep -F -q -- "$2" "$1"' _ "$case_dir/stub/requests.log" "$hq_path"
 
 echo
 echo "$pass passed, $fail failed"
